@@ -1,4 +1,4 @@
-"""Web server: gateway intake, sign-in, API and live updates. Standard library only."""
+"""Web server: gateway intake, sign-in, files and live updates. What the dashboard can ask for is in api.py."""
 import hashlib
 import hmac
 import json
@@ -17,18 +17,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import parser, reports
+from .api import ROUTES, Problem, changed, must, text
 from .engine import Engine
-from .reports import OUTCOMES
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 SESSION_S = 12 * 3600
 IMAGE_TYPES = {b"\x89PNG": "png", b"\xff\xd8\xff": "jpg", b"RIFF": "webp"}
-
-
-class Problem(Exception):
-    def __init__(self, text, code=400):
-        super().__init__(text)
-        self.code = code
 
 
 def oops():
@@ -45,33 +39,6 @@ def check_pw(pw, stored):
     return hmac.compare_digest(hash_pw(pw, stored.split(":")[0]), stored)
 
 
-# ---------- input checks ----------
-def text(d, key, most=60, need=True):
-    v = d.get(key)
-    v = v.strip() if isinstance(v, str) else ""
-    if need and not v:
-        raise Problem(f"Enter a {key.replace('_', ' ')}.")
-    if len(v) > most:
-        raise Problem(f"The {key.replace('_', ' ')} is too long (at most {most} characters).")
-    return v
-
-
-def number(d, key, low, high):
-    v = d.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
-        raise Problem(f"The {key.replace('_', ' ')} must be between {low} and {high}.")
-    return v
-
-
-def outline(d):
-    pts = d.get("points")
-    ok = isinstance(pts, list) and 3 <= len(pts) <= 60 and all(
-        isinstance(p, list) and len(p) == 2 and all(isinstance(c, (int, float)) and 0 <= c <= 1 for c in p) for p in pts)
-    if not ok:
-        raise Problem("Draw the area with at least three corners, inside the plan.")
-    return json.dumps(pts)
-
-
 class App:
     def __init__(self, db, data_dir, demo=False, auto=False):
         self.db, self.dir, self.demo, self.auto = db, Path(data_dir), demo, auto      # auto: started by Windows
@@ -83,6 +50,7 @@ class App:
         self.engine = Engine(db, self.on_event)
         self.live, self.cond, self.running = None, threading.Condition(), True
         self.fails, self.phone_error, self.mqtt_status = {}, None, None
+        self.arrived, self.watching = {}, 0     # gateway address -> its messages so far; until when their text is kept
 
     # ---------- background work ----------
     def start(self):
@@ -124,7 +92,7 @@ class App:
             late.daemon = True
             return late.start()
         else:
-            what = data["label"] if data["kind"] == "gateway offline" or conf["phone_alert_names"] else "A staff badge"
+            what = data["label"] if data["kind"].startswith("gateway") or conf["phone_alert_names"] else "A staff badge"
             msg = {"title": data["kind"].capitalize(), "message": what, "priority": 3}
         self._queue(msg)
 
@@ -161,9 +129,22 @@ class App:
             found = parser.parse(json.loads(body))
         except (ValueError, RecursionError):
             found = []
-        if not found and body.strip() not in (b"", b"[]", b"{}"):
-            self.engine.unread.append({"gateway": gw, "at": time.time(), "text": body[:600].decode("utf-8", "replace")})
-        self.engine.heard(gw, found, time.time())
+        now, known = time.time(), self.engine.badges.keys() | self.engine.gateway_of.keys() | {gw}
+        odd = not found and body.strip() not in (b"", b"[]", b"{}")
+        if odd:
+            self.engine.unread.append({"gateway": gw, "at": now, "text": parser.masked(body, known)})
+        if gw in self.arrived or len(self.arrived) < 200:
+            m = self.arrived.setdefault(gw, {"messages": 0, "signals": 0, "odd": 0, "text": ""})
+            m["messages"] += 1
+            m["signals"] += len(found)
+            m["odd"] += odd
+            m["last"], m["text"] = now, parser.masked(body, known) if now < self.watching else ""
+        self.engine.heard(gw, found, now)
+
+    def monitor(self, now):
+        """For the technician: what has arrived from every gateway. The text of messages is kept only while somebody looks."""
+        self.watching = now + 10
+        return {"gateways": [{"mac": g} | m for g, m in sorted(self.arrived.items())], "unread": list(self.engine.unread)}
 
     # ---------- accounts ----------
     def user_for(self, token):
@@ -198,363 +179,6 @@ class App:
 
 def _digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
-
-
-# ---------- API ----------
-ROUTES = []
-
-
-def route(method, pattern, level="manager"):
-    def add(f):
-        ROUTES.append((method, re.compile(pattern + r"\Z"), level, f))
-        return f
-    return add
-
-
-def changed(app, user, what):
-    app.db.log(user["username"], what)
-    app.engine.reload()
-    return {"ok": True}
-
-
-def viewed(app, user, what):
-    """Note who looked at personal data: once in ten minutes for the same thing."""
-    if not app.db.one("SELECT 1 FROM audit WHERE who=? AND what=? AND ts>?", user["username"], what, time.time() - 600):
-        app.db.log(user["username"], what)
-
-
-def must(app, table, id_):
-    row = app.db.one(f"SELECT * FROM {table} WHERE id=?", id_)     # table names are fixed in this file
-    if not row:
-        raise Problem("That item no longer exists. Reload the page.", 404)
-    return row
-
-
-@route("GET", "/api/config")
-def config(app, user, q, d):
-    e = app.engine
-    with e.lock:
-        out = {"plans": app.db.all("SELECT * FROM plans ORDER BY id"), "zones": list(e.zones.values()),
-               "gateways": list(e.gateways.values()), "roles": list(e.roles.values()), "rules": list(e.rules.values()),
-               "staff": sorted(e.staff.values(), key=lambda s: s["name"]), "stale": sorted(e.stale),
-               "samples": {z: len(c[0]) for z, c in e.prints.items() if c}, "teach_seconds": {z: e.teach_seconds(z) for z in e.zones},
-               "settings": e.conf, "taught": sorted(e.taught)}
-    if user["level"] == "admin":
-        out["users"] = app.db.all("SELECT id,username,level FROM users ORDER BY username")
-        out["intake_path"] = f"/ingest/{app.key}/"
-    else:
-        out["settings"] = {k: v for k, v in e.conf.items() if k != "phone_alert_url"}
-    return out
-
-
-@route("GET", "/api/check")
-def check(app, user, q, d):
-    return app.engine.self_check()
-
-
-def save_rules(c, zone_id, role_id, rules, by):
-    """rules: {other id: {mode, minutes}}; `by` says whether the other id is a role or an area."""
-    if not isinstance(rules, dict):
-        raise Problem("Choose who may enter.")
-    for other, r in rules.items():
-        if not isinstance(r, dict) or r.get("mode") not in ("allow", "limit", "deny"):
-            raise Problem("Choose allowed, short visits or not allowed for every role.")
-        minutes = number(r, "minutes", 0.25, 480) if r["mode"] == "limit" else 3
-        pair = (int(other), zone_id) if by == "role" else (role_id, int(other))
-        c.execute("INSERT INTO rules VALUES(?,?,?,?) ON CONFLICT(role_id,zone_id) DO UPDATE SET "
-                  "mode=excluded.mode,minutes=excluded.minutes", (*pair, r["mode"], minutes))
-
-
-@route("POST", "/api/zones")
-def add_zone(app, user, q, d):
-    must(app, "plans", d.get("plan_id"))
-    name, pts = text(d, "name"), outline(d)
-    with app.db.tx() as c:
-        zid = c.execute("INSERT INTO zones(plan_id,name,points,private,alert_after,shape_changed) VALUES(?,?,?,?,?,?)",
-                        (d["plan_id"], name, pts, bool(d.get("private")), number(d, "alert_after", 0, 120), time.time())).lastrowid
-        save_rules(c, zid, None, d.get("rules", {}), "role")
-    return changed(app, user, f"Added area {name}") | {"id": zid}
-
-
-@route("PUT", r"/api/zones/(\d+)")
-def edit_zone(app, user, q, d, zid):
-    old, name, pts = must(app, "zones", zid), text(d, "name"), outline(d)
-    moved = time.time() if json.loads(pts) != json.loads(old["points"]) else old["shape_changed"]
-    with app.db.tx() as c:
-        c.execute("UPDATE zones SET name=?,points=?,private=?,alert_after=?,shape_changed=? WHERE id=?",
-                  (name, pts, bool(d.get("private")), number(d, "alert_after", 0, 120), moved, zid))
-        save_rules(c, int(zid), None, d.get("rules", {}), "role")
-    return changed(app, user, f"Changed area {name}")
-
-
-@route("DELETE", r"/api/zones/(\d+)")
-def del_zone(app, user, q, d, zid):
-    z = must(app, "zones", zid)
-    app.db.run("DELETE FROM zones WHERE id=?", zid)
-    return changed(app, user, f"Deleted area {z['name']}")
-
-
-@route("PUT", r"/api/gateways/([a-z0-9_-]{1,32})")
-def save_gateway(app, user, q, d, gid):
-    gid = parser.norm_mac(gid) or gid
-    must(app, "plans", d.get("plan_id"))
-    name, x, y = text(d, "name"), number(d, "x", 0, 1), number(d, "y", 0, 1)
-    old = app.db.one("SELECT * FROM gateways WHERE id=?", gid)
-    app.db.run("INSERT INTO gateways VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,"
-               "plan_id=excluded.plan_id,x=excluded.x,y=excluded.y", gid, name, d["plan_id"], x, y)
-    if not old or (old["x"], old["y"], old["plan_id"]) != (x, y, d["plan_id"]):
-        app.db.put("gateways_changed", time.time())       # taught signals no longer match
-    return changed(app, user, f"Saved gateway {name}")
-
-
-@route("DELETE", r"/api/gateways/([a-z0-9_-]{1,32})")
-def del_gateway(app, user, q, d, gid):
-    app.db.run("DELETE FROM gateways WHERE id=?", gid)
-    app.db.put("gateways_changed", time.time())
-    return changed(app, user, f"Removed gateway {gid}")
-
-
-def role_fields(d):
-    if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(d.get("color"))):
-        raise Problem("Choose a colour.")
-    return text(d, "name"), d["color"]
-
-
-@route("POST", "/api/roles")
-def add_role(app, user, q, d):
-    name, color = role_fields(d)
-    if app.db.one("SELECT 1 FROM roles WHERE name=?", name):
-        raise Problem("There is already a role with that name.")
-    with app.db.tx() as c:
-        rid = c.execute("INSERT INTO roles(name,color) VALUES(?,?)", (name, color)).lastrowid
-        save_rules(c, None, rid, d.get("rules", {}), "zone")
-    return changed(app, user, f"Added role {name}") | {"id": rid}
-
-
-@route("PUT", r"/api/roles/(\d+)")
-def edit_role(app, user, q, d, rid):
-    must(app, "roles", rid)
-    name, color = role_fields(d)
-    if app.db.one("SELECT 1 FROM roles WHERE name=? AND id<>?", name, rid):
-        raise Problem("There is already a role with that name.")
-    with app.db.tx() as c:
-        c.execute("UPDATE roles SET name=?,color=? WHERE id=?", (name, color, rid))
-        save_rules(c, None, int(rid), d.get("rules", {}), "zone")
-    return changed(app, user, f"Changed role {name}")
-
-
-@route("DELETE", r"/api/roles/(\d+)")
-def del_role(app, user, q, d, rid):
-    r = must(app, "roles", rid)
-    if app.db.one("SELECT 1 FROM staff WHERE role_id=?", rid):
-        raise Problem("Some staff still have this role. Give them another role first.")
-    app.db.run("DELETE FROM roles WHERE id=?", rid)
-    return changed(app, user, f"Deleted role {r['name']}")
-
-
-def staff_fields(app, d, sid=None):
-    name = text(d, "name")
-    must(app, "roles", d.get("role_id"))
-    badge = None
-    if d.get("badge"):
-        badge = parser.norm_mac(d["badge"])
-        if not badge:
-            raise Problem("A badge address has 12 letters and digits, like C4:9A:01:22:3B:4F.")
-        other = app.db.one("SELECT name FROM staff WHERE badge=? AND id IS NOT ?", badge, sid)
-        if other:
-            raise Problem(f"That badge already belongs to {other['name']}.")
-    start, end = str(d.get("shift_start")), str(d.get("shift_end"))
-    if not all(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) for t in (start, end)) or start == end:
-        raise Problem("Enter different start and end times for the shift.")
-    days = "".join(sorted(set(str(d.get("days", "")))))
-    if not re.fullmatch(r"[1-7]+", days):
-        raise Problem("Choose at least one working day.")
-    notice = d.get("notice_date") or None
-    if notice and not re.fullmatch(r"\d{4}-\d\d-\d\d", str(notice)):
-        raise Problem("Enter the date the written notice was given.")
-    return name, d["role_id"], badge, start, end, days, notice
-
-
-@route("POST", "/api/staff")
-def add_staff(app, user, q, d):
-    f = staff_fields(app, d)
-    app.db.run("INSERT INTO staff(name,role_id,badge,shift_start,shift_end,days,notice_date) VALUES(?,?,?,?,?,?,?)", *f)
-    return changed(app, user, f"Added staff member {f[0]}")
-
-
-@route("PUT", r"/api/staff/(\d+)")
-def edit_staff(app, user, q, d, sid):
-    must(app, "staff", sid)
-    f = staff_fields(app, d, int(sid))
-    app.db.run("UPDATE staff SET name=?,role_id=?,badge=?,shift_start=?,shift_end=?,days=?,notice_date=? WHERE id=?", *f, sid)
-    return changed(app, user, f"Changed staff member {f[0]}")
-
-
-@route("DELETE", r"/api/staff/(\d+)")
-def del_staff(app, user, q, d, sid):
-    s = must(app, "staff", sid)
-    app.db.run("DELETE FROM staff WHERE id=?", sid)        # location history goes with them
-    return changed(app, user, f"Removed staff member {s['name']} and their location history")
-
-
-@route("POST", "/api/pair")
-def pair(app, user, q, d):
-    app.engine.pairing.clear()
-    app.engine.pairing_until = time.time() + 30
-    return {"ok": True}
-
-
-@route("GET", "/api/pair")
-def pair_list(app, user, q, d):
-    with app.engine.lock:
-        near = sorted(((r, m) for m, (r, _) in app.engine.pairing.items()), reverse=True)[:6]
-        return {"found": [{"badge": m, "rssi": r, "owner": app.engine.badges.get(m) and
-                           app.engine.staff[app.engine.badges[m]]["name"]} for r, m in near],
-                "left": max(0, round(app.engine.pairing_until - time.time()))}
-
-
-@route("POST", "/api/teach")
-def teach(app, user, q, d):
-    z, badge = must(app, "zones", d.get("zone_id")), parser.norm_mac(d.get("badge", ""))
-    if not badge:
-        raise Problem("Choose the badge you will carry.")
-    e, now = app.engine, time.time()
-    if not e.order.get(z["plan_id"]):
-        raise Problem("Place at least one gateway on this plan first.")
-    off = [e.gateways[g]["name"] for g in e.order[z["plan_id"]] if now - e.gw_seen.get(g, 0) > 10]
-    if off:
-        raise Problem(f"No data from {', '.join(off)}. Every gateway on this plan must send data while you teach. "
-                      "Check its power, network cable and filter.")
-    e.start_teach(z["id"], badge, now)
-    app.db.log(user["username"], f"Taught area {z['name']}")
-    return {"ok": True}
-
-
-@route("DELETE", "/api/teach")
-def stop_teach(app, user, q, d):
-    with app.engine.lock:
-        t, app.engine.teach = app.engine.teach, None
-        if t:                       # a half-finished walk must not count as taught
-            app.db.run("DELETE FROM fingerprints WHERE zone_id=?", t["zone_id"])
-        app.engine.reload()
-    return {"ok": True}
-
-
-@route("POST", "/api/answer")
-def answer(app, user, q, d):
-    """Record, change or (outcome "") take back the answer to one or more alerts.
-
-    `allow_minutes` also lets those people stay in those areas without an alert for that long.
-    """
-    ids, outcome, now = d.get("ids"), d.get("outcome"), time.time()
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 500 or not all(type(i) is int for i in ids):
-        raise Problem("Choose which alert to answer.")
-    if outcome != "" and outcome not in OUTCOMES:
-        raise Problem("Choose what happened.")
-    minutes = number(d, "allow_minutes", 1, 480) if outcome == "permitted" and "allow_minutes" in d else 0
-    note = text(d, "note", 500, need=False) if "note" in d else None
-    rows = [must(app, "violations", i) for i in ids]
-    pairs = {(v["staff_id"], v["zone_id"]): v for v in rows}
-    if minutes and not all(s in app.engine.staff and z in app.engine.zones for s, z in pairs):
-        raise Problem("That person or area has been removed.")
-    marks = ",".join("?" * len(ids))
-    with app.db.tx() as c:
-        c.execute(f"UPDATE violations SET ack_by=?,ack_at=?,outcome=? WHERE id IN ({marks})",
-                  (*((user["username"], now, outcome) if outcome else (None, None, None)), *ids))
-        if note is not None:
-            c.execute(f"UPDATE violations SET note=? WHERE id IN ({marks})", (note, *ids))
-        if outcome != "permitted":          # permission given with an answer ends when that answer changes
-            c.execute(f"UPDATE passes SET until=? WHERE until>? AND violation_id IN ({marks})", (now, now, *ids))
-        for (sid, zid), v in pairs.items() if minutes else ():
-            c.execute("UPDATE passes SET until=? WHERE until>? AND staff_id=? AND zone_id=?", (now, now, sid, zid))
-            c.execute("INSERT INTO passes(staff_id,zone_id,violation_id,given_by,until) VALUES(?,?,?,?,?)",
-                      (sid, zid, v["id"], user["username"], now + minutes * 60))
-    app.engine.reload()
-    for v in rows:
-        if v["ack_at"] and v["outcome"] != outcome:
-            app.db.log(user["username"], f"Changed the answer for {v['staff_name']} in {v['zone_name']}, {_when(v['started'])}: "
-                       f"{OUTCOMES[v['outcome']]} (by {v['ack_by']}) to {OUTCOMES.get(outcome, 'Not checked')}")
-    for v in pairs.values() if minutes else ():
-        app.db.log(user["username"], f"Allowed {v['staff_name']} in {v['zone_name']} until {_when(now + minutes * 60)}")
-    return {"ok": True, "until": now + minutes * 60 if minutes else None}
-
-
-def _when(t):
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
-
-
-@route("DELETE", r"/api/passes/(\d+)")
-def end_pass(app, user, q, d, pid):
-    p, now = must(app, "passes", pid), time.time()
-    app.db.run("UPDATE passes SET until=? WHERE id=? AND until>?", now, pid, now)
-    s, z = app.engine.staff.get(p["staff_id"]), app.engine.zones.get(p["zone_id"])
-    return changed(app, user, f"Ended the permission for {s and s['name']} in {z and z['name']}")
-
-
-@route("GET", "/api/report")
-def report(app, user, q, d):
-    out = reports.build(app.db, q.get("from", ""), q.get("to", ""))
-    viewed(app, user, f"Viewed report {q['from']} to {q['to']}")
-    return out
-
-
-@route("GET", "/api/history")
-def history(app, user, q, d):
-    app.engine.save_visits()
-    out = reports.day(app.db, q.get("day", ""))
-    viewed(app, user, f"Viewed movement history of {q['day']}")
-    return out
-
-
-@route("GET", "/api/audit")
-def audit(app, user, q, d):
-    return app.db.all("SELECT ts,who,what FROM audit ORDER BY id DESC LIMIT 200")
-
-
-@route("GET", "/api/unread", "admin")
-def unread(app, user, q, d):
-    return list(app.engine.unread)
-
-
-@route("PUT", "/api/settings", "admin")
-def settings(app, user, q, d):
-    url = text(d, "phone_alert_url", 300, need=False)
-    if url and not re.fullmatch(r"https?://[^/\s]+(/[^/\s]+)*/[A-Za-z0-9_-]{1,64}", url):
-        raise Problem("The phone alert address should look like http://192.168.1.10:8090/restaurant.")
-    new = {"site_name": text(d, "site_name"), "phone_alert_url": url, "phone_alert_names": bool(d.get("phone_alert_names")),
-           "keep_location_days": number(d, "keep_location_days", 1, 365), "keep_violation_days": number(d, "keep_violation_days", 1, 1095),
-           "gateway_offline_s": number(d, "gateway_offline_s", 15, 3600), "badge_missing_s": number(d, "badge_missing_s", 60, 7200)}
-    for k, v in new.items():
-        app.db.put(k, v)
-    return changed(app, user, "Changed settings")
-
-
-@route("POST", "/api/users", "admin")
-def add_user(app, user, q, d):
-    level = d.get("level")
-    if level not in ("admin", "manager"):
-        raise Problem("Choose what this person can do.")
-    return changed(app, user, f"Added account {app.add_user(d, level)}")
-
-
-@route("DELETE", r"/api/users/(\d+)", "admin")
-def del_user(app, user, q, d, uid):
-    u = must(app, "users", uid)
-    if u["id"] == user["id"]:
-        raise Problem("You cannot delete the account you are signed in with.")
-    with app.db.tx() as c:
-        c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-        c.execute("DELETE FROM users WHERE id=?", (uid,))
-    return changed(app, user, f"Deleted account {u['username']}")
-
-
-@route("DELETE", r"/api/plans/(\d+)")
-def del_plan(app, user, q, d, pid):
-    p = must(app, "plans", pid)
-    if len(app.db.all("SELECT id FROM plans")) == 1:
-        raise Problem("Keep at least one floor plan. Replace its image instead.")
-    app.db.run("DELETE FROM plans WHERE id=?", pid)
-    return changed(app, user, f"Deleted floor plan {p['name']}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -651,8 +275,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, self.save_plan(user, q))
         m = re.fullmatch(r"/api/report/(\w+)\.csv", path)
         if m and self.command == "GET":
-            app.db.log(user["username"], f"Downloaded {m[1]} report {q.get('from')} to {q.get('to')}")
-            out = reports.to_csv(reports.build(app.db, q.get("from", ""), q.get("to", "")), m[1])
+            app.engine.save_visits()
+            make = reports.movements if m[1] == "movements" else reports.build
+            out = reports.to_csv(make(app.db, q.get("from", ""), q.get("to", "")), m[1])
+            app.db.log(user["username"], f"Downloaded {m[1]} report {q['from']} to {q['to']}")
             name = f'{m[1]}-{q["from"]}-to-{q["to"]}.csv'
             return self.reply(200, out.encode(), "text/csv; charset=utf-8", [("Content-Disposition", f'attachment; filename="{name}"')])
         for method, pattern, level, f in ROUTES:
@@ -698,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, f.read_bytes(), {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[f.suffix[1:]])
 
     def save_plan(self, user, q):
-        """New plan, or a new image for an existing one (?id=). Areas keep their relative position."""
+        """New plan, or a new image for an existing one (?id=). Areas keep their relative position, and the plan its width."""
         app, raw = self.app, self.body(15_000_000)
         ext = next((e for sig, e in IMAGE_TYPES.items() if raw.startswith(sig)), None)
         if not ext or (ext == "webp" and raw[8:12] != b"WEBP"):
@@ -710,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
         old = must(app, "plans", q["id"]) if q.get("id") else None
         (app.dir / "plans" / file).write_bytes(raw)
         if old:
-            app.db.run("UPDATE plans SET name=?,file=?,w=?,h=? WHERE id=?", name, file, w, h, old["id"])
+            app.db.run("UPDATE plans SET name=?,file=?,w=?,h=?,m_per_px=? WHERE id=?", name, file, w, h, old["m_per_px"] * old["w"] / w, old["id"])
             pid = old["id"]
         else:
             pid = app.db.run("INSERT INTO plans(name,file,w,h) VALUES(?,?,?,?)", name, file, w, h)

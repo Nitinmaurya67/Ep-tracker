@@ -1,23 +1,25 @@
-import { S, put, h, api, reload, guard, field, toast, role } from "./util.js";
+import { S, put, h, api, reload, guard, field, toast, store } from "./util.js";
+import { chime } from "./sound.js";
 import * as live from "./live.js";
-import * as areas from "./areas.js";
+import * as plan from "./plan.js";
 import * as staff from "./staff.js";
 import * as reports from "./reports.js";
 import * as history from "./history.js";
 import * as devices from "./devices.js";
+import * as calibrate from "./calibrate.js";
 import * as settings from "./settings.js";
 
-const VIEWS = { live: ["Live", live], areas: ["Areas", areas], staff: ["Staff", staff], reports: ["Reports", reports],
-  devices: ["Devices", devices], settings: ["Settings", settings], history: ["Movement history", history, "reports"] };    // third: its tab
+const VIEWS = { live: ["Live", live], plan: ["Floor plan", plan], staff: ["Staff", staff], reports: ["Reports", reports],
+  devices: ["Devices", devices], settings: ["Settings", settings], history: ["Movement history", history, "reports"], distance: ["Signal and distance", calibrate, "devices"] };    // third: its tab
 const $ = id => document.getElementById(id);
-let view, lastLive = 0, known = null, turn = 0;
+let view, title, lastLive = 0, known = null, turn = 0;
 
 async function show() {
   const [key, query] = location.hash.slice(1).split("?"), name = VIEWS[key] ? key : "live", mine = ++turn;
   view?.leave?.();
   view = VIEWS[name][1];
   for (const a of $("nav").children) a.toggleAttribute("aria-current", a.hash === "#" + (VIEWS[name][2] || name));
-  document.title = `${VIEWS[name][0]} | ${S.cfg.settings.site_name}`;
+  title = VIEWS[name][0]; document.title = `${title} | ${S.cfg.settings.site_name}`;
   $("main").className = name;
   put($("main"));
   await guard(async () => {
@@ -32,11 +34,13 @@ function onLive(e) {
   S.live = JSON.parse(e.data); lastLive = Date.now();
   const n = S.live.alerts.length, d = S.live.health.length;
   badge("#live", n); badge("#devices", d);
+  document.title = `${n ? `(${n}) ` : ""}${title} | ${S.cfg.settings.site_name}`;
   const fresh = known ? S.live.alerts.filter(a => !known.has(a.id)) : [];
   known ??= new Set();
   for (const a of S.live.alerts) a.ids.forEach(i => known.add(i));
   if (fresh.length) {
-    if (navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(250);     // quiet on purpose: no sound near guests
+    if (navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(250);
+    if (store.get("sound", false)) chime();
     if ("Notification" in window && Notification.permission === "granted")
       for (const a of fresh) new Notification(`${a.zone_name}: ${a.reason.toLowerCase()}`, { body: `${a.staff_name}, ${a.role_name}`, tag: "v" + a.id, silent: true });
   }

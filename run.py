@@ -70,7 +70,7 @@ def main():
             f.unlink()
         print("Preparing the demo...", flush=True)
     db = DB(str(data / ("demo.db" if o.demo else "tracker.db")))
-    demo.prepare(db) if o.demo else seed.seed(db)
+    world = demo.prepare(db) if o.demo else seed.seed(db)
     app = App(db, data, o.demo, o.auto)
     try:
         httpd = serve(app, host, o.port, o.cert, o.key)
@@ -80,7 +80,7 @@ def main():
     if o.mqtt:
         mqtt_in.start(app, o.mqtt, o.mqtt_port, o.mqtt_topic, o.mqtt_user, os.environ.get("MQTT_PASSWORD"), o.mqtt_tls)
     if o.demo:
-        demo.run(app, o.port)
+        demo.run(app, o.port, world)
     print(f"Open {scheme}://localhost:{o.port} on this computer", flush=True)
     if not o.demo and host == "0.0.0.0":
         try:

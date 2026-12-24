@@ -2,7 +2,7 @@
 
 MOKO's public MKGW1 document says scans are uploaded as JSON over MQTT or HTTP but does not list
 the field names, so this accepts the common spellings anywhere in the message instead of
-assuming one layout. Messages it cannot read are shown on the Health page.
+assuming one layout. Messages it cannot read are shown on the Devices page.
 """
 import re
 
@@ -17,6 +17,14 @@ def norm_mac(v):
     """'AA:BB:cc-..' -> 'aabbcc...' or None if it is not a MAC address."""
     s = re.sub(r"[:\-\s]", "", str(v)).lower()
     return s if re.fullmatch(r"[0-9a-f]{12}", s) else None
+
+
+def masked(raw, known):
+    """The text of a message for the technician, without the addresses of devices that are not ours (guests' phones)."""
+    text = raw[:4000].decode("utf-8", "replace")
+    text = re.sub(r"(?i)\b[0-9a-f]{2}(?:([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}|[0-9a-f]{10})\b",
+                  lambda m: m[0] if norm_mac(m[0]) in known else "(other device)", text)
+    return re.sub(r"(?i)\b[0-9a-f]{13,}\b", lambda m: m[0][:4] + "...", text)[:1500]      # raw adverts can hold addresses too
 
 
 def _key(k):

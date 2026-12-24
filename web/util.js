@@ -64,14 +64,29 @@ export const confirmBox = (title, text, action) => dialog(close => [
   h("div", { className: "row end" }, h("button", { onclick: () => close(false) }, "Cancel"),
     h("button", { className: "danger", onclick: () => close(true) }, action))]);
 export function field(label, input, hint) { return h("label", {}, h("span", {}, label), input, hint && h("small", {}, hint)); }
+// A form in a dialog. `save` may throw: its message is shown and the dialog stays open. extra: more buttons, [label, what close() gets].
+export const form = (title, content, save, label = "Save", extra) => dialog(close => {
+  const err = h("p", { className: "bad", role: "alert" });
+  return h("form", { onsubmit: async e => {
+    e.preventDefault(); err.textContent = "";
+    try { close(await save() ?? true); } catch (x) { err.textContent = x.message; }
+  } }, h("h2", {}, title), content, err, h("div", { className: "row end" },
+    extra && h("button", { type: "button", className: "danger", onclick: () => close(extra[1]) }, extra[0]),
+    h("button", { type: "button", onclick: () => close() }, "Cancel"), h("button", { className: "main" }, label)));
+});
 export const pick = (options, value, props = {}) => h("select", props,
   options.map(([v, t]) => h("option", { value: v, selected: String(v) === String(value) }, t)));
+
+// What this device remembers: which layers are shown, sound, light or dark.
+export const store = {
+  get(key, usual) { try { return JSON.parse(localStorage[key]) ?? usual; } catch { return usual; } },
+  set(key, value) { try { localStorage[key] = JSON.stringify(value); } catch { /* private window: just not remembered */ } } };
 
 export const by = (list, id) => list.find(x => x.id === Number(id) || x.id === id);
 export const role = id => by(S.cfg.roles, id);
 export const zone = id => by(S.cfg.zones, id);
 export const areaName = z => S.cfg.plans.length > 1 ? `${z.name} (${by(S.cfg.plans, z.plan_id).name})` : z.name;
-export const dot = id => h("i", { className: "dot", style: { background: role(id)?.color } });
+export const dot = (id, kind) => h("i", { className: kind === "item" ? "dot thing" : "dot", style: { background: role(id)?.color } });
 export const iso = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 export const clock = (t, seconds) => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(seconds && { second: "2-digit" }) }) : "";
 export const stamp = t => t ? new Date(t * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
@@ -82,6 +97,7 @@ export function span(sec) {
   if (sec < 3600) return `${Math.floor(sec / 60)} min ${sec % 60} s`;
   return `${Math.floor(sec / 3600)} h ${Math.floor(sec % 3600 / 60)} min`;
 }
+export const far = m => `${m < 19.95 ? m.toFixed(1) : Math.round(m)} m`;
 export const mac = b => b && /^[0-9a-f]{12}$/.test(b) ? b.toUpperCase().match(/../g).join(":") : b;
 export function planPicker(onchange) {
   return S.cfg.plans.length > 1 && h("label", {}, h("span", {}, "Floor plan"),

@@ -2,16 +2,15 @@
 import json
 
 W, H = 2000, 1116
-# Alert delay: 2 s suits rooms with walls. Areas that open onto each other need about 15 s, because
-# signals alone cannot tell which side of an invisible line somebody is standing on.
-ZONES = [  # name, private, alert delay in seconds, outline in image pixels
-    ("Kitchen", 0, 2, [(428, 100), (949, 100), (949, 369), (428, 369)]),
-    ("Bar", 0, 15, [(428, 472), (640, 472), (640, 776), (428, 776)]),
-    ("Host desk", 0, 15, [(428, 832), (650, 832), (650, 955), (428, 955)]),
-    ("Dining area", 0, 15, [(428, 380), (1293, 380), (1293, 955), (650, 955), (650, 832), (428, 832),
+M_PER_PX = 1 / 75       # the plan's own 1.2 m arrows are about 90 px long; to be checked on site
+ZONES = [  # name, private, open to the areas around it, outline in image pixels
+    ("Kitchen", 0, 0, [(428, 100), (949, 100), (949, 369), (428, 369)]),
+    ("Bar", 0, 1, [(428, 472), (640, 472), (640, 776), (428, 776)]),
+    ("Host desk", 0, 1, [(428, 832), (650, 832), (650, 955), (428, 955)]),
+    ("Dining area", 0, 1, [(428, 380), (1293, 380), (1293, 955), (650, 955), (650, 832), (428, 832),
                            (428, 776), (640, 776), (640, 472), (428, 472)]),
     ("Restrooms", 1, 0, [(960, 100), (1293, 100), (1293, 369), (1072, 369), (1072, 380), (960, 380)]),
-    ("Outdoor seating", 0, 2, [(1310, 384), (1632, 384), (1632, 942), (1310, 942)]),
+    ("Outdoor seating", 0, 0, [(1310, 384), (1632, 384), (1632, 942), (1310, 942)]),
 ]
 ROLES = [("Kitchen staff", "#8a5a00"), ("Waiter", "#0b6e75"), ("Bartender", "#5b4bb5"),
          ("Host", "#2c6fb0"), ("Manager", "#3d4f52")]
@@ -32,12 +31,12 @@ def seed(db):
     if db.one("SELECT 1 FROM plans"):
         return
     with db.tx() as c:
-        plan = c.execute("INSERT INTO plans(name,file,w,h) VALUES(?,?,?,?)",
-                         ("Restaurant", "default-plan.webp", W, H)).lastrowid
+        plan = c.execute("INSERT INTO plans(name,file,w,h,m_per_px) VALUES(?,?,?,?,?)",
+                         ("Restaurant", "default-plan.webp", W, H, M_PER_PX)).lastrowid
         zid = {}
-        for name, private, after, pts in ZONES:
-            zid[name] = c.execute("INSERT INTO zones(plan_id,name,points,private,alert_after) VALUES(?,?,?,?,?)",
-                                  (plan, name, json.dumps([[x / W, y / H] for x, y in pts]), private, after)).lastrowid
+        for name, private, open_, pts in ZONES:
+            zid[name] = c.execute("INSERT INTO zones(plan_id,name,points,private,open) VALUES(?,?,?,?,?)",
+                                  (plan, name, json.dumps([[x / W, y / H] for x, y in pts]), private, open_)).lastrowid
         for name, color in ROLES:
             rid = c.execute("INSERT INTO roles(name,color) VALUES(?,?)", (name, color)).lastrowid
             for zone, z in zid.items():

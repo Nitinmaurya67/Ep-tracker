@@ -1,13 +1,15 @@
 // Answering alerts: the same on the Live page and in Reports.
-import { h, api, dialog, field, guard, toast, clock, stamp, span } from "./util.js";
+import { h, api, reload, dialog, field, guard, toast, clock, stamp, span } from "./util.js";
 
 export const ANSWERS = { genuine: "Violation", permitted: "I allowed it", "false alarm": "False alarm" };
 const DONE = { genuine: "Marked as a violation.", permitted: "Marked as allowed.", "false alarm": "Marked as a false alarm." };
 
 // Record one answer for all of these alerts, then offer to take it back or explain it.
 export async function answer(a, ids, outcome, minutes) {
-  const { until } = await api("POST", "/api/answer", { ids, outcome, ...(minutes && { allow_minutes: minutes }) });
-  toast(until ? `${a.staff_name} may be in ${a.zone_name} until ${clock(until)}.` : DONE[outcome], false,
+  const { until, often } = await api("POST", "/api/answer", { ids, outcome, ...(minutes && { allow_minutes: minutes }) });
+  const next = often?.alert === "quick" ? "normal" : "careful";
+  toast(until ? `${a.staff_name} may be in ${a.zone_name} until ${clock(until)}.` : DONE[outcome] + (often ? ` ${often.name} had ${often.n} in 7 days.` : ""), false,
+    ...often ? [["Be surer before alerting there", guard(async () => { await api("PUT", `/api/zones/${often.id}/alert`, { alert: next }); await reload(); toast(`Alerts in ${often.name} are now set to ${next}.`); })]] : [],
     ["Undo", guard(async () => { await api("POST", "/api/answer", { ids, outcome: "" }); toast("Answer taken back"); })],
     ["Add note", guard(async () => { if (await answerBox({ ...a, outcome }, ids)) toast("Note saved"); })]);
 }

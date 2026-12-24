@@ -1,3 +1,4 @@
+// Reports for a day or a range of days, and the kinds of report there are.
 import { S, put, h, api, guard, iso, stamp, clock, span, table, toast } from "./util.js";
 import { answerBox } from "./answer.js";
 const back = n => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
@@ -20,6 +21,7 @@ async function load() {
   const csv = k => h("a", { className: "button noprint", href: `/api/report/${k}.csv?from=${from}&to=${to}` }, "Download for Excel");
   const zones = [...new Set(r.time.map(t => t.zone_name))].sort(), people = {};
   for (const t of r.time) (people[t.staff_id] ??= { name: t.name, role: t.role })[t.zone_name] = t.seconds;
+  const most = Math.max(1, ...r.time.map(t => t.seconds)), spent = t => t && [span(t), h("span", { className: "gauge" }, h("i", { style: { width: `${100 * t / most}%` } }))];
   const change = v => h("button", { className: "link", ariaLabel: `${v.ack_at ? "Change" : "Answer"}: ${v.staff_name} in ${v.zone_name}, ${stamp(v.started)}`,
     onclick: guard(async () => { if (await answerBox(v)) { await load(); toast("Answer saved"); } }) }, v.ack_at ? "Change" : "Answer");
   const outcome = v => [v.ack_at ? { genuine: "Violation", permitted: "Was allowed" }[v.outcome] || "False alarm" : h("span", { className: "warn" }, "Not checked"), v.note && h("small", { className: "note" }, v.note)];
@@ -29,7 +31,8 @@ async function load() {
       m.false_per_staff_week != null && ` Marked as false alarms: ${m.false_alarms}, or ${m.false_per_staff_week.toFixed(1)} per person per week (target: below 1).`),
     section("Violations", "violations", table(["Entered", "Name", "Area", "#Stayed", "Outcome", "~Reason", "~Role", "~Checked by", ""], r.violations.map(v => [stamp(v.started), v.staff_name, v.zone_name,
       span((v.ended || v.last_seen) - v.started) + (v.ended ? "" : ", still there"), outcome(v), v.reason, v.role_name, v.ack_by ? `${v.ack_by}, ${stamp(v.ack_at)}` : "", change(v)]), "No violations in these dates.")),
-    section("Time in each area", "time", table(["Name", "Role", ...zones.map(z => "#" + z)], Object.values(people).map(p => [p.name, p.role, ...zones.map(z => p[z] ? span(p[z]) : "")]), "No time recorded in these dates.")),
+    section("Time in each area", "time", table(["Name", "Role", ...zones.map(z => "#" + z)], Object.values(people).map(p => [p.name, p.role, ...zones.map(z => spent(p[z]) || "")]), "No time recorded in these dates.")),
+    h("section", { className: "noprint" }, h("div", { className: "head" }, h("h2", {}, "Every movement"), csv("movements")), h("p", { className: "soft" }, "One line for every stay in an area, with its start and end. To see them on the plan, open ", h("a", { href: "#history" }, "Movement history"), ".")),
     section("Attendance", "attendance", table(["Day", "Name", "Role", "First seen", "Last seen"], r.attendance.map(x => [x.workday, x.name, x.role, clock(x.first_seen), clock(x.last_seen)]), "Nobody was seen in these dates.")),
     section("Device problems", null, table(["Started", "Device", "Problem", "Fixed", "#Lasted"], r.health.map(x => [stamp(x.started), x.label, x.kind[0].toUpperCase() + x.kind.slice(1), x.ended ? stamp(x.ended) : h("span", { className: "bad" }, "Not yet"), x.ended ? span(x.ended - x.started) : ""]), "No device problems in these dates.")),
     h("p", { className: "soft" }, `Location history is deleted after ${S.cfg.settings.keep_location_days} days, violations after ${S.cfg.settings.keep_violation_days} days. Time in private areas is never recorded.`));

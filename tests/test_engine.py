@@ -1,10 +1,12 @@
 import json
+import math
 import time
 import unittest
 
 from tracker import parser, seed
 from tracker.db import DB
-from tracker.engine import Engine, likelihoods, on_shift, zone_at
+from tracker.engine import SPOT_S, WALKING_S, Engine, on_shift
+from tracker.locate import SILENT, expected, metres, zone_at
 
 T0 = time.mktime((2026, 1, 5, 10, 0, 0, 0, 0, -1))       # a Monday, 10:00
 BADGE = "c49a01223b4f"
@@ -17,7 +19,7 @@ class Base(unittest.TestCase):
         seed.seed(self.db)
         self.z = {z["name"]: z["id"] for z in self.db.all("SELECT * FROM zones")}
         for name, (x, y) in SPOT.items():
-            self.db.run("INSERT INTO gateways VALUES(?,?,1,?,?)", self.gw(name), name, x / seed.W, y / seed.H)
+            self.db.run("INSERT INTO gateways(id,mac,name,plan_id,x,y) VALUES(?,?,?,1,?,?)", self.gw(name), self.gw(name), name, x / seed.W, y / seed.H)
         self.add("Asha", "Kitchen staff", BADGE)
         self.e = Engine(self.db, lambda k, d: self.events.append((k, d)))
         self.t = T0
@@ -27,6 +29,12 @@ class Base(unittest.TestCase):
     def gw(name):
         return name.split()[0].lower()
 
+    @staticmethod
+    def signal(where, name):
+        """What the gateway `name` hears from a badge at the place `where`: the usual loss with distance, and two walls."""
+        metres = math.dist(SPOT[where], SPOT[name]) * seed.M_PER_PX
+        return round(expected(math.hypot(metres, 1.6), -65) - (0 if where == name else 8))
+
     def add(self, name, role, badge, start="09:00", end="18:00", notice="2026-01-01"):
         return self.db.run("INSERT INTO staff(name,role_id,badge,shift_start,shift_end,notice_date) VALUES(?,"
                            "(SELECT id FROM roles WHERE name=?),?,?,?,?)", name, role, badge, start, end, notice)
@@ -35,7 +43,7 @@ class Base(unittest.TestCase):
         for _ in range(seconds):
             self.t += 1
             for name in SPOT:
-                self.e.heard(self.gw(name), [(badge, -50 if name == where else -85, None)] if where else [], self.t)
+                self.e.heard(self.gw(name), [(badge, self.signal(where, name), None)] if where else [], self.t)
             self.e.tick(self.t)
 
     def vio(self):
@@ -53,6 +61,20 @@ class Rules(Base):
         self.assertLessEqual(v["alerted"] - (T0 + 20), 5)
         self.assertAlmostEqual(v["ended"] - v["started"], 30, delta=4)
         self.assertEqual([k for k, _ in self.events].count("violation"), 1)
+
+    def test_how_sure_to_be_is_chosen_per_area(self):
+        def delay(open_, alert):
+            self.db.run("UPDATE zones SET open=?,alert=? WHERE name='Outdoor seating'", open_, alert)
+            self.e.reload()
+            self.stand("Kitchen", 45)                     # longer than a violation is continued
+            entered, before = self.t, len(self.vio())
+            self.stand("Outdoor seating", 45)
+            self.assertEqual(len(self.vio()), before + 1, (open_, alert))
+            return self.vio()[-1]["alerted"] - entered
+        quick, normal, careful = (delay(0, level) for level in ("quick", "normal", "careful"))
+        self.assertLessEqual(quick, normal)
+        self.assertLess(normal, careful)
+        self.assertGreater(delay(1, "quick"), 15)         # no wall in between: wait until it is clear
 
     def test_short_visits(self):
         self.stand("Dining area", 50)                     # one minute allowed
@@ -99,13 +121,13 @@ class Permission(Base):
 
     def test_no_alert_while_allowed_and_one_when_the_time_is_over(self):
         self.stand("Outdoor seating", 10)
-        self.allow("Outdoor seating", 30)
-        over = self.t + 1800
+        self.allow("Outdoor seating", 6)
+        over = self.t + 360
         for where in ("Outdoor seating", "Kitchen", "Outdoor seating"):
             self.stand(where, 60)
         self.assertEqual(len(self.vio()), 1)
         self.assertLess(self.vio()[0]["ended"], T0 + 13)
-        self.stand("Outdoor seating", 1625)
+        self.stand("Outdoor seating", 185)
         self.assertEqual(len(self.vio()), 2)
         v = self.vio()[1]
         self.assertEqual((v["reason"], v["started"]), ("Allowed time is over", over))
@@ -197,7 +219,7 @@ class TrackingOff(Base):
             for name in SPOT:
                 self.e.heard(self.gw(name), [(BADGE, -80, None)] if name == "Outdoor seating" else [], self.t)
             self.e.tick(self.t)
-        self.assertEqual(self.e.vector(BADGE, self.t), {"kitchen": -100, "dining": -100, "outdoor": -80, "restrooms": -100})
+        self.assertEqual(self.e.vector(BADGE, self.t)[0], {"kitchen": -100, "dining": -100, "outdoor": -80, "restrooms": -100})
         self.assertEqual([p["zone_id"] for p in self.e.snapshot(self.t)["people"]], [self.z["Outdoor seating"]])
         self.assertEqual((self.off(), len(self.vio())), ([], 1))
 
@@ -327,7 +349,7 @@ class OwnClocks(Base):
 
     def send(self, *names, at="Kitchen"):
         for name in names:
-            self.e.heard(self.gw(name), [(BADGE, -50 if name == at else -85, None)] if at else [], self.t)
+            self.e.heard(self.gw(name), [(BADGE, self.signal(at, name), None)] if at else [], self.t)
 
     def second(self):
         self.t += 1
@@ -341,34 +363,17 @@ class OwnClocks(Base):
         self.stand("Kitchen", 20)
         for _ in range(20):                               # the kitchen's messages stop coming; the others still hear her
             self.t += 1
-            self.send("Outdoor seating", "Restrooms")
-            self.e.heard("dining", [(BADGE, -70, None)], self.t)
+            self.send("Outdoor seating", "Restrooms", "Dining area")
             self.e.tick(self.t)
             self.assertEqual(self.where(), "Kitchen")
         self.assertEqual(self.vio(), [])
 
     def test_a_silent_gateway_is_left_out_of_the_comparison(self):
-        taught = {"Kitchen": (-50, -70, -85, -85), "Dining area": (-90, -65, -85, -85),
-                  "Outdoor seating": (-95, -70, -50, -95), "Restrooms": (-80, -75, -95, -50)}
-        for name, row in taught.items():
-            for _ in range(5):
-                self.db.run("INSERT INTO fingerprints(zone_id,ts,vec) VALUES(?,?,?)", self.z[name], self.t,
-                            json.dumps(dict(zip(("kitchen", "dining", "outdoor", "restrooms"), row))))
-        self.e.reload()
         for _ in range(20):                               # in the kitchen, whose own gateway has no power
             self.t += 1
-            for g, r in (("dining", -70), ("outdoor", -85), ("restrooms", -85)):
-                self.e.heard(g, [(BADGE, r, None)], self.t)
+            self.send("Dining area", "Outdoor seating", "Restrooms")
             self.e.tick(self.t)
         self.assertEqual(self.where(), "Kitchen")
-
-    def test_an_unknown_signal_says_nothing(self):
-        taught = {1: [bytes([50, 52]), bytes([80, 84])], 2: [bytes([80, 82]), bytes([60, 58])], 3: [], 4: [b"", b""]}
-        self.assertEqual(likelihoods([None, -75], taught), likelihoods([-75], {z: c[1:] for z, c in taught.items()}))
-        self.assertEqual(max(likelihoods([-55, None], taught).items(), key=lambda x: x[1])[0], 1)
-        self.assertEqual(likelihoods([None, None], taught), {})
-        many = {1: [bytes([50])] * 80, 2: [bytes([99])] * 80}               # far from everything on 80 gateways: no crash
-        self.assertEqual(set(likelihoods([-75] * 80, many)), {1, 2})
 
     def test_a_still_badge_heard_in_pieces(self):
         for _ in range(6):                                # one advert every five seconds, reaching us over two
@@ -397,14 +402,15 @@ class OwnClocks(Base):
                 self.send(*sending, at=None)
                 if i % every == 0:
                     self.e.heard("dining", [(BADGE, -50, None)], self.t)
-            return self.e.vector(BADGE, self.t)
+            return self.e.vector(BADGE, self.t)[0]
         self.stand("Kitchen", 5)
-        self.assertEqual(after(2, *SPOT), {"dining": -50, "kitchen": -50, "outdoor": -85, "restrooms": -85})     # still fresh
-        everyone = {"dining": -50, "kitchen": -100, "outdoor": -100, "restrooms": -100}
+        was = {self.gw(n): max(SILENT + 1, self.signal("Kitchen", n)) for n in SPOT}
+        self.assertEqual(after(2, *SPOT), was | {"dining": -50})                             # still fresh
+        everyone = {"dining": -50, "kitchen": SILENT, "outdoor": SILENT, "restrooms": SILENT}
         self.assertEqual(after(1, *SPOT), everyone)                                          # two whole rounds without it
-        self.assertEqual(after(3, "Kitchen"), {"dining": -50, "kitchen": -100})
-        self.assertEqual(after(20, "Kitchen"), {"dining": -50, "kitchen": -100})
-        self.assertEqual(after(2, *SPOT), {"dining": -50, "kitchen": -100})                  # the others have only just come back
+        self.assertEqual(after(3, "Kitchen"), {"dining": -50, "kitchen": SILENT})
+        self.assertEqual(after(20, "Kitchen"), {"dining": -50, "kitchen": SILENT})
+        self.assertEqual(after(2, *SPOT), {"dining": -50, "kitchen": SILENT})                # the others have only just come back
         self.assertEqual(after(2, *SPOT), everyone)
         self.stand("Kitchen", 5)
         self.assertEqual(after(6, *SPOT, every=5), {"dining": -50})                          # standing still: rounds take longer
@@ -417,7 +423,7 @@ class OwnClocks(Base):
                 self.send("Restrooms", at=None)
                 for i, g in enumerate(("kitchen", "dining", "outdoor")):        # one after the other
                     self.e.heard(g, [(BADGE, -60, None)], self.t + i / 10)
-            return self.e.vector(BADGE, self.t + .2).get("restrooms")
+            return self.e.vector(BADGE, self.t + .2)[0].get("restrooms")
         for _ in range(12):
             self.t += 1
             self.send(*SPOT, at=None)
@@ -430,92 +436,224 @@ class OwnClocks(Base):
     def test_a_message_is_judged_only_once(self):
         self.stand("Kitchen", 20)
         self.stand("Outdoor seating", 1)
-        before = dict(self.e.people[1].belief)
+        before = self.e.people[1].belief
         self.t += 1
         self.send(*SPOT, at=None)
         self.e.tick(self.t)
         self.assertEqual(self.e.people[1].belief, before)
 
-    def test_teaching_uses_the_whole_walk(self):
-        self.stand("Kitchen", 3)
-        self.e.start_teach(self.z["Kitchen"], BADGE, self.t, 40)
-        for i in range(40):                               # a signal every two seconds; the restrooms hear every third one
-            self.t += 1
-            for name in SPOT:
-                heard = i % 2 == 0 and (name != "Restrooms" or i % 6 == 0)
-                self.e.heard(self.gw(name), [(BADGE, -60, None)] if heard else [], self.t)
-            self.e.tick(self.t)
-        self.assertGreater(self.db.one("SELECT COUNT(*) AS n FROM fingerprints")["n"], 35)
-
-    def test_teaching_waits_for_every_gateway(self):
-        self.stand("Kitchen", 3)
-        self.e.start_teach(self.z["Kitchen"], BADGE, self.t, 40)
-        for i in range(40):
-            self.t += 1
-            self.send(*(n for n in SPOT if n != "Dining area" or i % 8 < 2))
-            self.e.tick(self.t)
-        got = [json.loads(f["vec"]) for f in self.db.all("SELECT vec FROM fingerprints")]
-        self.assertGreater(len(got), 15)
-        self.assertEqual({len(v) for v in got}, {len(SPOT)})
+    def test_the_strength_of_a_badge_is_remembered(self):
+        self.stand("Kitchen", 40)
+        known = self.e.strength[BADGE]
+        self.stand(None, 30)                              # out of reach: where she is, is forgotten
+        self.assertIsNone(self.e.people[1].belief)
+        self.stand("Kitchen", 1)
+        self.assertEqual(max(range(3), key=self.e.strength[BADGE].__getitem__), max(range(3), key=known.__getitem__))
+        self.db.run("UPDATE staff SET badge=NULL")
+        self.e.reload()
+        self.assertEqual(self.e.strength, {})
 
 
 class Teaching(Base):
-    def test_teach_all_areas_then_use_them(self):
-        for z in self.z.values():
-            self.e.start_teach(z, BADGE, self.t, 20)
-            where = next((n for n in SPOT if self.z[n] == z), None)
-            for _ in range(20):
-                self.t += 1
-                for n in SPOT:
-                    self.e.heard(self.gw(n), [(BADGE, -50 if n == where else -60 - 4 * z, None)], self.t)
-                self.e.tick(self.t)
-        self.assertEqual(self.e.taught, {1})
-        self.db.run("INSERT INTO zones(plan_id,name,points) VALUES(1,'New room','[[0.5,0.7],[0.6,0.7],[0.6,0.8]]')")
-        self.e.reload()
-        self.assertEqual(self.e.taught, {1})              # a new untaught area leaves the others alone
-        self.db.put("gateways_changed", self.t + 1)
-        self.e.reload()
-        self.assertEqual(self.e.stale, set(self.z.values()))
+    def record(self, at, vec, seconds=SPOT_S):
+        """Stand on a spot (pixels) while the gateways hear these signals. None: that gateway is not sending."""
+        self.e.record(BADGE, self.t, {"kind": "spot", "plan_id": 1, "x": at[0] / seed.W, "y": at[1] / seed.H})
+        for _ in range(seconds):
+            self.t += 1
+            for name, r in vec.items():
+                if r is not None:
+                    self.e.heard(self.gw(name), [(BADGE, r, None)] if r > SILENT else [], self.t)
+            self.e.tick(self.t)
 
-    def test_a_gateway_that_was_off_while_one_area_was_taught(self):
-        taught = {"Kitchen": (-50, -70, -85, -85), "Dining area": (-70, -50, -85, -85),
-                  "Outdoor seating": (-95, -70, -50, -95), "Restrooms": (-80, -75, -95, -50)}
-        for name, row in taught.items():
-            for i in range(9):
-                vec = dict(zip(("kitchen", "dining", "outdoor", "restrooms"), row))
-                if name == "Dining area" and i < 8 or i == 0:       # hardly known there; one gap elsewhere is normal
-                    del vec["kitchen"]
-                self.db.run("INSERT INTO fingerprints(zone_id,ts,vec) VALUES(?,?,?)", self.z[name], self.t, json.dumps(vec))
-        self.e.reload()
-        self.assertEqual((self.e.taught, self.e.compare[1]), ({1}, ["dining", "outdoor", "restrooms"]))
-        self.assertEqual(self.e.stale, {self.z["Dining area"]})         # shown as "Teach again"
-        for where in ("Kitchen", "Dining area", "Outdoor seating", "Dining area"):
-            for _ in range(15):
-                self.t += 1
-                for g, r in zip(("kitchen", "dining", "outdoor", "restrooms"), taught[where]):
-                    self.e.heard(g, [(BADGE, r, None)], self.t)
-                self.e.tick(self.t)
-            self.assertEqual(self.e.snapshot(self.t)["people"][0]["zone_id"], self.z[where])
-        self.db.run("DELETE FROM fingerprints WHERE zone_id=?", self.z["Dining area"])
-        self.e.reload()
-        self.assertEqual((self.e.compare[1], self.e.stale), (["dining", "kitchen", "outdoor", "restrooms"], set()))
+    def vecs(self):
+        return [json.loads(s["vec"]) for s in self.db.all("SELECT vec FROM spots ORDER BY id")]
 
-    def test_all_gateways_replaced(self):
-        for z in self.z.values():
-            self.db.run("INSERT INTO fingerprints(zone_id,ts,vec) VALUES(?,?,?)", z, self.t, '{"gone": -50}')
-        self.e.reload()
-        self.assertEqual((self.e.taught, self.e.stale), (set(), set(self.z.values())))
-        self.stand("Kitchen", 5)                                        # back to the loudest gateway
-        self.assertEqual(self.e.snapshot(self.t)["people"][0]["zone_id"], self.z["Kitchen"])
-
-    def test_deleting_the_area_that_is_being_taught(self):
+    def test_a_spot_keeps_the_average_and_who_heard_nothing(self):
         self.stand("Kitchen", 3)
-        self.e.start_teach(self.z["Outdoor seating"], BADGE, self.t, 20)
-        self.stand("Outdoor seating", 5)
-        self.db.run("DELETE FROM zones WHERE id=?", self.z["Outdoor seating"])
+        self.e.gw_up["outdoor"] = self.t + 1              # came back while recording: we cannot say that it heard nothing
+        self.e.record(BADGE, self.t, {"kind": "spot", "plan_id": 1, "x": .4, "y": .2})
+        self.assertEqual(self.e.snapshot(self.t)["recording"]["left"], SPOT_S)
+        for i in range(SPOT_S):
+            self.t += 1
+            self.e.heard("kitchen", [(BADGE, -60 - i % 2 * 10, None)], self.t)
+            for g in ("dining", "outdoor"):
+                self.e.heard(g, [(BADGE, -94, None)] if i == 0 else [], self.t)      # heard once: by chance
+            self.e.tick(self.t)
+        self.assertEqual(self.vecs(), [{"kitchen": -65, "dining": SILENT}])          # the restrooms sent nothing at all
+        done = self.e.snapshot(self.t)
+        self.assertIsNone(done["recording"])
+        self.assertEqual((done["recorded"]["ok"], done["recorded"]["gateways"]), (True, 1))
+
+    def test_nothing_heard_is_not_saved(self):
+        self.record((760, 235), {n: SILENT for n in SPOT})
+        self.assertEqual((self.vecs(), self.e.recorded["ok"]), ([], False))
+
+    def test_taught_spots_change_what_is_expected(self):
+        x = SPOT["Outdoor seating"]
+        odd = {"Kitchen": -70, "Dining area": -66, "Outdoor seating": -80, "Restrooms": -88}     # nothing like the usual formula
+        self.assertNotEqual(self.shown(odd), "Outdoor seating")
+        for dx, dy in ((0, 0), (-150, -150), (0, 200), (-150, 200)):
+            self.record((x[0] + dx, x[1] + dy), odd)
+        self.assertEqual(self.shown(odd), "Outdoor seating")
+
+    def shown(self, vec, seconds=15):
+        self.stand(None, 25)
+        for _ in range(seconds):
+            self.t += 1
+            for name, r in vec.items():
+                self.e.heard(self.gw(name), [(BADGE, r, None)], self.t)
+            self.e.tick(self.t)
+        zone = self.e.snapshot(self.t)["people"][0]["zone_id"]
+        return next((n for n, i in self.z.items() if i == zone), None)
+
+    def test_a_moved_gateway_forgets_only_its_own_part(self):
+        self.record(SPOT["Kitchen"], {n: -70 for n in SPOT})
+        self.db.run("UPDATE gateways SET x=.3,moved=? WHERE id='dining'", self.t + 1)
         self.e.reload()
+        self.assertEqual(set(self.e.spots[0]["vec"]), {"kitchen", "outdoor", "restrooms"})
+        self.db.run("DELETE FROM gateways WHERE id='outdoor'")
+        self.db.run("INSERT INTO gateways(id,mac,name,plan_id,x,y) VALUES('new','new','New',1,.5,.5)")
+        self.e.reload()                                   # a new gateway knows nothing about the old spots
+        self.assertEqual(set(self.e.spots[0]["vec"]), {"kitchen", "restrooms"})
+        self.assertEqual(set(self.e.map(1).expect), {"kitchen", "dining", "restrooms", "new"})
+        self.stand("Kitchen", 10)                         # and everything still works
+        self.assertEqual(self.e.people[1].zone, self.z["Kitchen"])
+
+    def test_replacing_the_hardware_keeps_what_was_taught(self):
+        self.record(SPOT["Kitchen"], {n: -70 for n in SPOT})
+        before = self.e.map(1)
+        self.db.run("UPDATE gateways SET mac='aabbccddeeff' WHERE id='kitchen'")
+        self.e.reload()
+        self.assertIs(self.e.map(1), before)
+        self.e.heard("kitchen", [(BADGE, -70, None)], self.t + 1)
+        self.assertIn("kitchen", self.e.new_gateways)     # the old one is a stranger now
+        self.e.heard("aabbccddeeff", [(BADGE, -70, None)], self.t + 1)
+        self.assertEqual(self.e.gw_seen["kitchen"], self.t + 1)
+
+    def test_how_many_spots(self):
+        need = {n: self.e.spots_needed(i) for n, i in self.z.items()}
+        self.assertEqual((need["Host desk"], need["Kitchen"], need["Dining area"]), (2, 5, 14))
+
+    def test_a_measured_distance(self):
+        self.stand("Kitchen", 3)
+        self.e.record(BADGE, self.t, {"kind": "distance", "gateway_id": "kitchen", "metres": 4, "turned": 1})
+        for r in (-70, -72, -71, -69, -70, -70, -71, -69, -30, -99):        # one reading far too high, one far too low
+            self.t += 1
+            self.e.heard("kitchen", [(BADGE, r, None)], self.t)
+            self.e.tick(self.t)
+        d, = self.db.all("SELECT * FROM distances")
+        self.assertEqual((d["gateway_id"], d["metres"], d["turned"], d["rssi"]), ("kitchen", 4, 1, -70.25))
+        self.e.record(BADGE, self.t, {"kind": "distance", "gateway_id": "dining", "metres": 4, "turned": 0})
+        self.stand(None, SPOT_S)
+        self.assertEqual((self.e.recorded["ok"], len(self.db.all("SELECT * FROM distances"))), (False, 1))
+
+
+class Places(Base):
+    def test_position_is_close_and_inside_the_area(self):
+        for where in ("Kitchen", "Outdoor seating", "Dining area"):
+            self.stand(where, 25)
+            p = self.e.snapshot(self.t)["people"][0]
+            self.assertEqual(zone_at(p["x"], p["y"], list(self.e.zones.values()))["name"], where)
+            off = math.dist((p["x"] * seed.W, p["y"] * seed.H), SPOT[where]) * seed.M_PER_PX
+            self.assertLess(off, 1.5)
+            self.assertGreaterEqual(p["radius"], 1)
+            self.assertGreater(p["sure"], .8)
+
+    def test_no_position_and_no_signals_from_a_private_area(self):
         self.stand("Kitchen", 20)
-        self.assertEqual(self.e.snapshot(self.t)["people"][0]["zone_id"], self.z["Kitchen"])
+        self.assertEqual(self.e.signals(1, self.t)[0]["id"], "kitchen")
+        self.stand("Restrooms", 25)
+        p = self.e.snapshot(self.t)["people"][0]
+        self.assertEqual((p["status"], p["x"], p["y"], p["radius"], p["sure"]), ("private", None, None, None, None))
+        self.assertEqual(self.e.signals(1, self.t), [])
+
+    def test_signals_in_metres(self):
+        self.stand("Kitchen", 20)
+        self.assertEqual([r["id"] for r in self.e.signals(1, self.t)], ["kitchen", "restrooms", "dining", "outdoor"])
+        nearest = self.e.signals(1, self.t)[0]
+        self.assertAlmostEqual(metres(nearest["rssi"], *nearest["formula"]), 1.6, delta=.2)
+
+    def test_two_floors(self):
+        self.db.run("INSERT INTO plans(id,name,file,w,h,m_per_px) VALUES(2,'Upstairs','',1000,1000,.01)")
+        up = self.db.run("INSERT INTO zones(plan_id,name,points) VALUES(2,'Rooms','[[0,0],[1,0],[1,1],[0,1]]')")
+        self.db.run("INSERT INTO gateways(id,mac,name,plan_id,x,y) VALUES('up','up','Up',2,.5,.5)")
+        self.e.reload()
+        self.stand("Kitchen", 10)
+        for i in range(12):                               # up the stairs: heard best there, and still faintly below
+            self.t += 1
+            self.e.heard("up", [(BADGE, -70, None)], self.t)
+            self.e.heard("kitchen", [(BADGE, -88, None)], self.t)
+            self.e.tick(self.t)
+            if i < 2:
+                self.assertEqual(self.e.people[1].plan, 1)      # one loud signal is not enough
+        self.assertEqual((self.e.people[1].plan, self.e.people[1].zone), (2, up))
+        self.stand("Kitchen", 10)
+        self.assertEqual(self.e.people[1].zone, self.z["Kitchen"])
+
+    def test_a_plan_without_areas_or_gateways(self):
+        self.db.run("DELETE FROM zones")
+        self.e.reload()
+        self.stand("Kitchen", 5)
+        self.assertEqual(self.e.snapshot(self.t)["people"][0]["status"], "not seen")
+        self.db.run("DELETE FROM gateways")
+        self.e.reload()
+        self.stand("Kitchen", 5)
+        self.assertEqual(self.e.map(1).forecast(), {})
+
+    def test_items_need_neither_shift_nor_notice(self):
+        self.db.run("UPDATE staff SET kind='item',notice_date=NULL,shift_start='01:00',shift_end='02:00'")
+        self.e.reload()
+        self.stand("Outdoor seating", 20)
+        p = self.e.snapshot(self.t)["people"][0]
+        self.assertEqual((p["kind"], p["status"], p["zone_id"], len(self.vio())), ("item", "here", self.z["Outdoor seating"], 1))
+
+
+class WalkTest(Base):
+    def test_only_what_the_tester_says_counts(self):
+        self.e.start_test(BADGE, self.t)
+        self.stand("Kitchen", 10)
+        self.assertEqual(self.e.test_result(), {})        # nothing said yet
+        self.e.test_says(self.z["Kitchen"], self.t)
+        self.stand("Kitchen", WALKING_S + 9)
+        self.assertEqual(self.e.test_result(), {"Kitchen": [10, 10, {}]})
+        self.e.test_says(self.z["Bar"], self.t)           # she says bar, but is still in the kitchen
+        self.stand("Kitchen", WALKING_S + 4)
+        self.assertEqual(self.e.test_result()["Bar"], [5, 0, {"Kitchen": 5}])
+        self.assertEqual(self.e.snapshot(self.t)["test"]["shown"], self.z["Kitchen"])
+
+
+class Switches(Base):
+    def setUp(self):
+        super().setUp()
+        e = self.db.run("INSERT INTO equipment(plan_id,kind,name,x,y) VALUES(1,'switch','PoE switch',.3,.4)")
+        for name in ("Kitchen", "Dining area", "Restrooms"):
+            self.db.run("INSERT INTO cables(plan_id,kind,points,from_ref,to_ref) VALUES(1,'poe','[]',?,?)",
+                        *((f"equipment:{e}", f"gateway:{self.gw(name)}")[::1 if name == "Kitchen" else -1]))
+        self.e.reload()
+        self.stand("Kitchen", 5)
+        self.events.clear()
+
+    def quiet(self, *names, seconds=70):
+        for _ in range(seconds):
+            self.t += 1
+            for name in SPOT:
+                if name not in names:
+                    self.e.heard(self.gw(name), [], self.t)
+            self.e.tick(self.t)
+        return [d for k, d in self.events if k == "health"]
+
+    def test_one_message_when_the_switch_has_no_power(self):
+        told = self.quiet("Kitchen", "Dining area", "Restrooms")
+        self.assertEqual(told, [{"kind": "gateways offline", "label": "All 3 on PoE switch"}])
+        self.assertEqual((self.e.snapshot(self.t)["quiet_switches"], len(self.e.snapshot(self.t)["health"])), ([1], 3))
+        self.stand("Kitchen", 3)
+        self.assertEqual(self.e.snapshot(self.t)["quiet_switches"], [])
+        self.events.clear()
+        self.assertEqual(len(self.quiet("Kitchen", "Dining area", "Restrooms")), 1)      # and again the next time
+
+    def test_a_single_gateway_is_named(self):
+        self.assertEqual(self.quiet("Kitchen"), [{"kind": "gateway offline", "label": "Kitchen"}])
+        self.assertEqual(self.e.snapshot(self.t)["quiet_switches"], [])
 
 
 class Parser(unittest.TestCase):

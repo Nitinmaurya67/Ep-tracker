@@ -1,29 +1,54 @@
-import { S, put, h, api, guard, confirmBox, reload, stamp, clock, when, span, mac, table, toast } from "./util.js";
-let main, box, last;
-export function render(m) { main = m; last = null; box = h("div", { className: "page" }); put(main, box); update(); extra(); }
+// Is everything working? Gateways, badges, this program, and what arrives from the gateways.
+import { S, put, h, api, guard, stamp, clock, when, span, mac, table, by, toast, reload, dialog } from "./util.js";
+import { GEAR } from "./cables.js";
+let box, look, timer;
+export function render(m) { look = null; box = h("div", { className: "page" }); put(m, box); update(); }
+export function leave() { clearInterval(timer); timer = null; }
+
 export function update() {
   if (!S.live || !box?.isConnected) return;
-  const L = S.live, look = JSON.stringify([L.health.map(x => x.id), L.gateways.map(g => [g.online, clock(g.last)]), L.people.map(p => [p.status, clock(p.last_heard), p.battery]), L.new_gateways, L.running_since]);
-  if (look === last || box.contains(document.activeElement) && last) return;
-  last = look;
-  const old = box.querySelector("#extra") || h("div", { id: "extra" });
-  const status = p => ({ "off duty": "Off duty", "no notice": "Not tracked, no written notice", "no badge": "No badge" })[p.status];
+  const L = S.live, live = g => L.gateways.find(x => x.id === g.id) || {};
+  const now = JSON.stringify([L.health.map(x => x.id), L.gateways.map(g => [g.online, clock(g.last)]), L.people.map(p => [p.status, clock(p.last_heard), p.battery]), L.new_gateways, L.running_since, S.cfg.gateways, L.quiet_switches]);
+  if (now !== look && !(look && box.contains(document.activeElement))) { look = now; build(L, live); }
+  for (const g of S.cfg.gateways) { const el = box.querySelector(`[data-rate="${g.id}"]`); if (el) el.textContent = live(g).online ? live(g).rate.toFixed(1) : ""; }
+}
+function build(L, live) {
+  const status = p => ({ "off duty": "Off duty", "no notice": "Not tracked, no written notice", "no badge": "No badge", "not seen": h("span", { className: "warn" }, "Not heard") })[p.status] || "Working";
+  const plan = g => by(S.cfg.plans, g.plan_id), metres = g => `${(g.x * plan(g).w * plan(g).m_per_px).toFixed(1)}, ${(g.y * plan(g).h * plan(g).m_per_px).toFixed(1)}`;
+  const quiet = L.quiet_switches.map(id => by(S.cfg.equipment, id)).filter(Boolean), waiting = S.cfg.gateways.filter(g => !g.mac || !live(g).online);      // planned, or silent and perhaps replaced
+  const old = box.querySelector("#connect") || connect();
   put(box, h("h1", {}, "Devices"),
-    h("section", {}, h("h2", {}, L.health.length ? "Needs attention" : "Everything is working"), L.health.length > 0 && table(["Device", "Problem", "Since"], L.health.map(x => [x.label, h("span", { className: "bad" }, x.kind[0].toUpperCase() + x.kind.slice(1)), stamp(x.started)]))),
-    L.new_gateways.length > 0 && h("section", {}, h("h2", {}, "New gateways"), h("p", {}, `${L.new_gateways.map(mac).join(", ")} ${L.new_gateways.length > 1 ? "are" : "is"} sending data but not on a plan. Use Add gateway on the Areas page.`)),
-    h("section", {}, h("h2", {}, "Gateways"), table(["Name", "Address", "Status", "Last heard", ""], S.cfg.gateways.map(g => { const x = L.gateways.find(y => y.id === g.id) || {}; return [g.name, mac(g.id), x.online ? "Online" : h("span", { className: "bad" }, "Offline"), stamp(x.last) || "Never",
-      h("button", { className: "link", ariaLabel: `Remove ${g.name}`, onclick: guard(async () => { if (await confirmBox(`Remove ${g.name}?`, "Areas on its plan will need to be taught again.", "Remove gateway")) { await api("DELETE", `/api/gateways/${g.id}`); await reload(); last = null; update(); toast("Gateway removed"); } }) }, "Remove")]; }), "No gateways yet. Add them on the Areas page.")),
-    h("section", {}, h("h2", {}, "Badges"), table(["Name", "Badge", "Status", "Last heard", "Battery"], S.cfg.staff.filter(p => p.badge).map(p => { const x = L.people.find(y => y.id === p.id) || {}; return [p.name, mac(p.badge), status(x) || (x.status === "not seen" ? h("span", { className: "warn" }, "Not seen") : "Working"), stamp(x.last_heard) || "Never",
+    h("section", {}, h("h2", {}, L.health.length ? "Needs attention" : "Everything is working"),
+      quiet.map(e => h("p", { className: "bad" }, `Every gateway on ${e.name} is silent. Look at that ${GEAR[e.kind]} first: its power, and its network cable.`)),
+      L.health.length > 0 && table(["Device", "Problem", "Since"], L.health.map(x => [x.label, h("span", { className: "bad" }, x.kind[0].toUpperCase() + x.kind.slice(1)), stamp(x.started)]))),
+    L.new_gateways.length > 0 && h("section", {}, h("h2", {}, "New gateway heard"), L.new_gateways.map(m => h("div", { className: "row" }, h("b", {}, mac(m)), "sends data but is not on a plan.",
+      waiting.map(g => h("button", { onclick: guard(async () => { await api("PUT", `/api/gateways/${g.id}`, { ...g, mac: m }); await reload(); look = null; update(); toast(`${g.name} linked`); }) }, g.mac ? `It replaces ${g.name}` : `It is ${g.name}`)),
+      h("a", { className: "button", href: "#plan?mode=gateways" }, "Put it on the plan")))),
+    h("section", {}, h("div", { className: "head" }, h("h2", {}, "Gateways"), h("a", { className: "button", href: "#plan?mode=gateways" }, "Open the floor plan")),
+      table(["Name", "~Address", "Status", "#Signals per second", "Last heard", "~From left, top (m)", "~Height", ""], S.cfg.gateways.map(g => { const x = live(g); return [h("a", { href: `#plan?mode=gateways&gateway=${g.id}` }, g.name), mac(g.mac) || h("span", { className: "soft" }, "Not entered"),
+        !g.mac ? "Planned" : x.online ? "Online" : h("span", { className: "bad" }, "Offline"), h("span", { "data-rate": g.id }), stamp(x.last) || "Never", metres(g), `${g.height} m`, h("a", { href: `#distance?gateway=${g.id}` }, "Signal test")]; }), "No gateways yet. Add them on the Floor plan page.")),
+    h("section", {}, h("h2", {}, "Badges"), table(["Name", "~Address", "Status", "Last heard", "Battery"], S.cfg.staff.filter(p => p.badge).map(p => { const x = L.people.find(y => y.id === p.id) || {}; return [p.name, mac(p.badge), status(x), stamp(x.last_heard) || "Never",
       x.battery ? h("span", { className: x.battery < 2500 ? "bad" : "" }, `${(x.battery / 1000).toFixed(2)} V`) : "Not reported"]; }), "No badges assigned yet.")),
     h("section", {}, h("h2", {}, "This program"), h("p", {}, `Tracking since ${when(L.running_since)}. `, L.auto ? "It starts by itself with Windows, and again if it stops."
       : S.me.demo ? "The demo runs only until its window is closed." : h("span", { className: "warn" }, "It does not start by itself yet, so after a power cut nobody is tracked until someone starts it. On the server PC, run once: python run.py --autostart on")),
       L.was_off && h("p", {}, `Tracking was last off from ${stamp(L.was_off.started)} to ${stamp(L.was_off.ended)}, for ${span(L.was_off.ended - L.was_off.started)}. Reports list every time.`)), old);
 }
-const extra = guard(async () => {
-  if (!S.cfg.intake_path) return;
-  const un = await api("GET", "/api/unread"), el = box.querySelector("#extra");
-  el && put(el, h("section", {}, h("h2", {}, "Connecting a gateway"),
+
+// ---------- for whoever connects the gateways ----------
+function connect() {
+  const el = h("div", { id: "connect" });
+  if (S.cfg.intake_path) put(el, h("section", {}, h("h2", {}, "Connecting a gateway"),
       h("p", {}, "In the gateway's own settings page choose HTTP upload, JSON format, upload interval 1 second, and enter this address, ending with that gateway's MAC address:"),
       h("pre", {}, `${location.origin.replace("localhost", "SERVER-ADDRESS")}${S.cfg.intake_path}GATEWAY-MAC`), h("p", { className: "soft" }, "Treat this address like a password. Anyone who has it can send false locations.")),
-    un.length > 0 && h("section", {}, h("h2", {}, "Messages that could not be read"), h("p", {}, "These arrived but no badge address and signal strength were found in them. Send one to whoever maintains the system."), un.map(u => [h("span", { className: "soft" }, `${mac(u.gateway)}, ${stamp(u.at)}`), h("pre", {}, u.text)])));
+    h("section", {}, h("details", { ontoggle: e => { clearInterval(timer); if (e.target.open) { messages(); timer = setInterval(messages, 2000); } } }, h("summary", {}, "Watch what arrives from the gateways"), h("div", { id: "arrived" }))));
+  return el;
+}
+const messages = guard(async () => {
+  const el = document.getElementById("arrived");
+  if (!el) return clearInterval(timer);
+  const { gateways, unread } = await api("GET", "/api/messages"), name = m => S.cfg.gateways.find(g => g.mac === m)?.name || mac(m);
+  const text = (t, title) => t && h("button", { className: "link", onclick: () => dialog(close => [h("h2", {}, title), h("pre", {}, t), h("div", { className: "row end" }, h("button", { onclick: () => close() }, "Close"))]) }, "Show");
+  put(el, h("p", { className: "soft" }, "Addresses that are not your badges are hidden: they may be guests' phones."),
+    table(["Gateway", "#Messages", "#Signals", "#Not understood", "Last", "Latest message"], gateways.map(g => [name(g.mac), g.messages, g.signals, g.odd ? h("span", { className: "bad" }, g.odd) : 0, clock(g.last, true), text(g.text, `Latest message from ${name(g.mac)}`) || h("span", { className: "soft" }, "Waiting…")]), "Nothing has arrived yet. Check the gateway's network cable and the address above."),
+    unread.length > 0 && [h("h3", {}, "Messages that could not be read"), h("p", {}, "No badge address and signal strength were found in these. Send one to whoever maintains the system."), unread.map(u => [h("span", { className: "soft" }, `${mac(u.gateway)}, ${stamp(u.at)}`), h("pre", {}, u.text)])]);
 });

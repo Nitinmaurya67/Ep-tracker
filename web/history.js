@@ -1,5 +1,5 @@
 // Movement history: who was where at one moment, or one person's or one area's day.
-import { S, put, h, api, guard, role, zone, areaName, dot, iso, clock, span, table, dialog, planPicker } from "./util.js";
+import { S, put, h, api, guard, zone, areaName, dot, iso, clock, span, table, dialog, planPicker } from "./util.js";
 import { PlanMap } from "./map.js";
 import { tabs } from "./reports.js";
 const SIDE_TRIP = 20, BRIEF = 60;       // seconds. Why these: "Movement history" in README.md
@@ -48,7 +48,7 @@ function choose() {
   const show = h("select", { ariaLabel: "Show", onchange: guard(async e => {
     const [kind, id] = e.target.value.split(" "); q = id ? { [kind]: id } : {}; await go(day);
   }) }, h("option", { value: "", selected: !q.who && !q.area }, "Everyone at one moment"),
-    h("optgroup", { label: "One person's day" }, S.cfg.staff.map(p => h("option", { value: `who ${p.id}`, selected: q.who === String(p.id) }, p.name))),
+    h("optgroup", { label: "One person's or item's day" }, S.cfg.staff.map(p => h("option", { value: `who ${p.id}`, selected: q.who === String(p.id) }, p.name))),
     h("optgroup", { label: "One area's day" }, S.cfg.zones.filter(z => !z.private).map(z => h("option", { value: `area ${z.id}`, selected: q.area === String(z.id) }, areaName(z)))));
   const date = h("input", { type: "date", value: day, max: iso(), ariaLabel: "Date", onchange: guard(async () => { if (date.value) await go(date.value); }) });
   put(controls, show, date, h("button", { onclick: () => print() }, "Print"));
@@ -90,18 +90,18 @@ function moment() {
   put(box, h("div", { className: "board" },
     h("div", { className: "sheet" }, h("div", { className: "bar" }, planPicker(paint), time,
       h("button", { ariaLabel: "1 minute earlier", onclick: () => set(at - 60) }, "−1 min"), h("button", { ariaLabel: "1 minute later", onclick: () => set(at + 60) }, "+1 min"),
-      h("div", { className: "slide" }, h("span", { className: "soft" }, clock(lo)), slide, h("span", { className: "soft" }, clock(hi)))), map.svg),
+      h("div", { className: "slide" }, h("span", { className: "soft" }, clock(lo)), slide, h("span", { className: "soft" }, clock(hi)))), map.el),
     h("div", { className: "panel" }, list)));
 
   function draw() {
-    if (!map?.svg.isConnected) return;
+    if (!map?.el.isConnected) return;
     time.value = hm(at); slide.value = at; slide.setAttribute("aria-valuetext", clock(at, true));
     const now = stays.filter(v => v.start <= at && at < v.end), bad = v => v.alerts.some(a => a.started <= at && at < a.ended);
-    const people = now.map(v => ({ id: v.who, name: personOf(v.who).name, role_id: personOf(v.who).role_id, zone_id: v.area, violation: bad(v) }));
+    const people = now.map(v => ({ id: v.who, name: personOf(v.who).name, role_id: personOf(v.who).role_id, kind: personOf(v.who).kind, zone_id: v.area, violation: bad(v) }));
     const alarm = new Set(people.filter(p => p.violation).map(p => p.zone_id));
     map.drawAreas(z => alarm.has(z.id) ? "alarm" : "", z => { if (!z.private) location.hash = link({ area: z.id, day }); });
     map.drawPeople(people, id => location.hash = link({ who: id, day }), (z, who) => dialog(close => [h("h2", {}, `${who.length} people in ${areaName(z)}`),
-      h("div", { className: "names" }, who.map(p => h("a", { className: `button ${p.violation ? "danger" : ""}`, href: link({ who: p.id, day }), onclick: () => close() }, dot(p.role_id), p.name))),
+      h("div", { className: "names" }, who.map(p => h("a", { className: `button ${p.violation ? "danger" : ""}`, href: link({ who: p.id, day }), onclick: () => close() }, dot(p.role_id, p.kind), p.name))),
       h("div", { className: "row end" }, h("button", { onclick: () => close() }, "Close"))]));
     const groups = {};
     for (const v of now) (groups[v.area] ??= []).push(v);
@@ -114,7 +114,7 @@ function moment() {
       lost && h("p", { className: "warn" }, `Badge not heard at this time: ${lost}.`),
       !now.length && !off && h("p", { className: "soft" }, "Nobody was recorded at this time."),
       Object.entries(groups).map(([id, who]) => h("section", { className: "in" }, h("h3", {}, zone(id) ? h("a", { href: link({ area: id, day }) }, areaName(zone(id))) : who[0].name, " ", h("b", {}, who.length)),
-        h("ul", { className: "plain people" }, who.map(v => h("li", {}, h("span", {}, dot(personOf(v.who).role_id), h("a", { href: link({ who: v.who, day }) }, personOf(v.who).name)),
+        h("ul", { className: "plain people" }, who.map(v => h("li", {}, h("span", {}, dot(personOf(v.who).role_id, personOf(v.who).kind), h("a", { href: link({ who: v.who, day }) }, personOf(v.who).name)),
           h("span", { className: bad(v) ? "bad" : "soft" }, `${clock(v.start)} to ${ongoing(v) ? "now" : clock(v.end)}`)))))));
   }
   draw();

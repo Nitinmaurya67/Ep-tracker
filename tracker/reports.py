@@ -30,7 +30,7 @@ def build(db, first, last):
     attendance = db.all(
         "SELECT v.workday,s.name,r.name AS role,MIN(v.started) AS first_seen,MAX(v.ended) AS last_seen "
         "FROM visits v JOIN staff s ON s.id=v.staff_id JOIN roles r ON r.id=s.role_id "
-        "WHERE v.workday BETWEEN ? AND ? GROUP BY v.workday,s.id ORDER BY v.workday DESC,s.name", first, last)
+        "WHERE s.kind='person' AND v.workday BETWEEN ? AND ? GROUP BY v.workday,s.id ORDER BY v.workday DESC,s.name", first, last)
     health = db.all("SELECT * FROM health WHERE started<? AND (ended IS NULL OR ended>=?) ORDER BY started DESC", b, a)
     waits = [v["alerted"] - v["started"] for v in vio if v["reason"] == "Not allowed here"]
     false = sum(v["outcome"] == "false alarm" for v in vio)
@@ -65,8 +65,18 @@ def _safe(v):
     return "'" + v if isinstance(v, str) and v[:1] in "=+-@\t\r" else v
 
 
+def movements(db, first, last):
+    a, b = bounds(first, last)
+    return db.all("SELECT s.name,r.name AS role,v.zone_name,v.started,v.ended FROM visits v JOIN staff s ON s.id=v.staff_id "
+                  f"JOIN roles r ON r.id=s.role_id WHERE v.started<? AND v.ended>=? AND {SHOWN} ORDER BY v.started", b, a)
+
+
 def to_csv(rep, kind):
-    if kind == "violations":
+    """rep: from build(), or for the kind "movements" the list from movements()."""
+    if kind == "movements":
+        head = ["Name", "Role", "Area", "From", "To", "Minutes"]
+        rows = [[r["name"], r["role"], r["zone_name"], _t(r["started"]), _t(r["ended"]), round((r["ended"] - r["started"]) / 60, 1)] for r in rep]
+    elif kind == "violations":
         head = ["Name", "Role", "Area", "Reason", "Entered", "Alerted", "Left", "Minutes", "Acknowledged by", "Acknowledged at", "Outcome", "Note"]
         rows = [[v["staff_name"], v["role_name"], v["zone_name"], v["reason"], _t(v["started"]), _t(v["alerted"]), _t(v["ended"]),
                  round(((v["ended"] or v["last_seen"]) - v["started"]) / 60, 1), v["ack_by"] or "", _t(v["ack_at"]),
