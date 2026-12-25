@@ -1,5 +1,5 @@
 // Reports for a day or a range of days, and the kinds of report there are.
-import { S, put, h, api, guard, iso, stamp, clock, span, table, toast } from "./util.js";
+import { S, AT, put, h, api, guard, iso, stamp, clock, span, table, toast } from "./util.js";
 import { answerBox } from "./answer.js";
 const back = n => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
 let from = back(0), to = back(0), body;
@@ -18,7 +18,7 @@ export async function render(main) {
 }
 async function load() {
   const r = await api("GET", `/api/report?from=${from}&to=${to}`), m = r.summary;
-  const csv = k => h("a", { className: "button noprint", href: `/api/report/${k}.csv?from=${from}&to=${to}` }, "Download for Excel");
+  const csv = k => h("a", { className: "button noprint", href: `${AT}/api/report/${k}.csv?from=${from}&to=${to}` }, "Download for Excel");
   const zones = [...new Set(r.time.map(t => t.zone_name))].sort(), people = {};
   for (const t of r.time) (people[t.staff_id] ??= { name: t.name, role: t.role })[t.zone_name] = t.seconds;
   const most = Math.max(1, ...r.time.map(t => t.seconds)), spent = t => t && [span(t), h("span", { className: "gauge" }, h("i", { style: { width: `${100 * t / most}%` } }))];

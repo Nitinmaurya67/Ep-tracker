@@ -1,6 +1,6 @@
 // The floor plan page. Every way of working on the plan is a module of its own; this one gives them the map, the pointer and the keys.
 // A module may have: open(query), bar(), draw(), side(), down(e, p), move(e, p, held), up(e, p, moved), key(e), update(), close().
-import { S, h, put, phone, planPicker } from "./util.js";
+import { S, h, put, phone, planPicker, word } from "./util.js";
 import { PlanMap } from "./map.js";
 import { P, canUndo, takeBack, forgetSteps } from "./bench.js";
 import * as areas from "./plan-areas.js";
@@ -26,7 +26,7 @@ export function update() { mode?.update?.(); }
 function build() {
   bar = h("div", { className: "bar" }); panel = h("div", { className: "panel" }); told = h("p", { className: "told", role: "status", hidden: true });
   put(main, h("nav", { className: "tabs", ariaLabel: "What to work on" }, Object.entries(MODES).map(([k, [t]]) =>
-    h("a", { href: `#plan?mode=${k}`, "aria-current": k === name ? "page" : null }, t))),
+    h("a", { href: `#plan?mode=${k}`, "aria-current": k === name ? "page" : null }, word(t)))),
     h("div", { className: "split" }, h("div", { className: "sheet" }, bar, h("div", { className: "place" }), told), panel));
 }
 function show() {

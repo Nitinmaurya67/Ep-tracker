@@ -71,10 +71,11 @@ class Host(unittest.TestCase):
         finally:
             p.kill()
             p.wait()
-        copy, = (self.dir / "copy").glob("*/tracker.db")
-        db = sqlite3.connect(copy)
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM zones").fetchone()[0], 6)
-        db.close()
+        for copy, areas, plan in (("*/tracker.db", 6, "Restaurant"), ("*/lab/tracker.db", 4, "Lab")):      # both environments
+            copy, = (self.dir / "copy").glob(copy)
+            db = sqlite3.connect(copy)
+            self.assertEqual(db.execute("SELECT COUNT(*),(SELECT name FROM plans) FROM zones").fetchone(), (areas, plan))
+            db.close()
         self.assertIn("Started by Windows", (self.dir / "data" / "server.log").read_text(encoding="utf-8"))
 
 

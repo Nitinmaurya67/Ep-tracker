@@ -6,11 +6,15 @@ import secrets
 import statistics
 import time
 
-from . import parser, reports
-from .engine import WALLED
+from . import host, mqtt, parser, reports
+from .anchors import on_walls
+from .engine import WALLED, on_shift
 from .locate import LOSS_RANGE, SignalMap, fit, metres, zone_at
 from .reports import OUTCOMES
 from .templates import COLORS, SITE_TYPES, grid
+
+
+MOST_TRIED = 60         # gateways in one forecast
 
 
 class Problem(Exception):
@@ -50,11 +54,20 @@ def outline(d):
     return corners(d, 3, "Draw the area with at least three corners, inside the plan.")
 
 
-def a_badge(d):
-    badge = parser.norm_mac(d.get("badge", ""))
-    if not badge:
-        raise Problem("Choose the badge you are wearing.")
-    return badge
+def badge_id(app, v):
+    return parser.device_id(v) if app.engine.anchors else parser.norm_mac(v)
+
+
+def a_badge(app, d):
+    """Whose badge is worn for teaching, measuring or testing. Only our own badges, and nobody's who has not been told
+    in writing: otherwise this would be a way to follow a guest's phone, or somebody who does not know."""
+    e = app.engine
+    s = e.staff.get(e.badges.get(badge_id(app, d.get("badge", ""))))
+    if not s:
+        raise Problem("Choose the badge you are wearing. Add it on the Staff page first.")
+    if s["kind"] == "person" and not s["notice_date"]:
+        raise Problem(f"There is no written notice on record for {s['name']}. Enter its date on the Staff page first.")
+    return s
 
 
 # ---------- routes ----------
@@ -96,7 +109,7 @@ def config(app, user, q, d):
             zones, gateways, _ = e.on_plan(s["plan_id"])
             here = zone_at(s["x"], s["y"], zones)
             spots.append({k: s[k] for k in ("id", "plan_id", "x", "y", "ts")} | {
-                "zone_id": here and here["id"], "missing": [g["id"] for g in gateways if g["mac"] and g["id"] not in s["vec"]]})
+                "zone_id": here and here["id"], "missing": [g["id"] for g in gateways if g["mac"] and g["id"] not in s["knew"]]})
         out = {"plans": list(e.plans.values()), "zones": list(e.zones.values()), "gateways": list(e.gateways.values()),
                "equipment": list(e.equipment.values()), "cables": e.cables,
                "roles": list(e.roles.values()), "rules": list(e.rules.values()), "staff": sorted(e.staff.values(), key=lambda s: s["name"]),
@@ -104,7 +117,8 @@ def config(app, user, q, d):
                "tests": [t | {"result": json.loads(t["result"])} for t in app.db.all("SELECT * FROM tests ORDER BY id DESC LIMIT 10")]}
     if user["level"] == "admin":
         out["users"] = app.db.all("SELECT id,username,level FROM users ORDER BY username")
-        out["intake_path"] = f"/ingest/{app.key}/"
+        out["intake_path"] = f"{app.at}/ingest/{app.key}" + ("" if e.anchors else "/")
+        out["address"] = None if app.demo else host.address()
     else:
         out["settings"] = {k: v for k, v in e.conf.items() if k != "phone_alert_url"}
     return out
@@ -118,8 +132,9 @@ def edit_plan(app, user, q, d, pid):
     name, scale = text(d, "name") if "name" in d else p["name"], p["m_per_px"]
     if "m_per_px" in d:
         scale = number(d, "m_per_px", 1e-9, 1e9)
-        if not 1 <= scale * p["w"] <= 5000:
-            raise Problem(f"With that length the whole plan would be {scale * p['w']:.3g} m wide. Check the number you typed.")
+        if not 1 <= scale * max(p["w"], p["h"]) <= 5000:
+            raise Problem(f"With that length the whole plan would be {scale * max(p['w'], p['h']):.3g} m {'wide' if p['w'] >= p['h'] else 'long'}. "
+                          "Check the number you typed.")
     app.db.run("UPDATE plans SET name=?,m_per_px=?,scale_checked=? WHERE id=?", name, scale, int(d.get("checked", True) is not False if "m_per_px" in d else p["scale_checked"]), pid)
     return changed(app, user, f"Set the scale of {name}: {scale * p['w']:.1f} m wide" if "m_per_px" in d else f"Renamed floor plan to {name}")
 
@@ -231,16 +246,26 @@ def del_zone(app, user, q, d, zid):
 
 
 # ---------- gateways, what they are plugged into, and the cables ----------
+def _fixed(app):
+    """What hangs on the walls: a row of the table gateways."""
+    return "anchor" if app.engine.anchors else "gateway"
+
+
 def gateway_fields(app, d, gid=None):
     must(app, "plans", d.get("plan_id"))
     mac = None                          # a planned place: the hardware can come later
     if d.get("mac"):
-        mac = parser.norm_mac(d["mac"]) or str(d["mac"]).strip().lower()
-        if not re.fullmatch(r"[a-z0-9_-]{1,32}", mac):
-            raise Problem("A gateway address has 12 letters and digits, like A1:B2:C3:D4:E5:F6.")
+        if app.engine.anchors:
+            mac = parser.anchor_id(d["mac"])
+            if not mac:
+                raise Problem("Enter the anchor's major and minor number, like 1-5, or the 12 letters and digits of its address.")
+        else:
+            mac = parser.norm_mac(d["mac"]) or str(d["mac"]).strip().lower()
+            if not re.fullmatch(r"[a-z0-9_-]{1,32}", mac):
+                raise Problem("A gateway address has 12 letters and digits, like A1:B2:C3:D4:E5:F6.")
         other = app.db.one("SELECT name FROM gateways WHERE mac=? AND id IS NOT ?", mac, gid)
         if other:
-            raise Problem(f"That address already belongs to the gateway {other['name']}.")
+            raise Problem(f"That address already belongs to {'' if app.engine.anchors else 'the gateway '}{other['name']}.")
     return text(d, "name"), d["plan_id"], number(d, "x", 0, 1), number(d, "y", 0, 1), number(d, "height", 0.2, 20), mac
 
 
@@ -248,7 +273,7 @@ def gateway_fields(app, d, gid=None):
 def add_gateway(app, user, q, d):
     f, gid = gateway_fields(app, d), secrets.token_hex(4)
     app.db.run("INSERT INTO gateways(name,plan_id,x,y,height,mac,id) VALUES(?,?,?,?,?,?,?)", *f, gid)
-    return changed(app, user, f"Added gateway {f[0]}") | {"id": gid}
+    return changed(app, user, f"Added {_fixed(app)} {f[0]}") | {"id": gid}
 
 
 @route("PUT", r"/api/gateways/([\w-]{1,32})")
@@ -257,7 +282,7 @@ def save_gateway(app, user, q, d, gid):
     old, f = must(app, "gateways", gid), gateway_fields(app, d, gid)
     moved = old["moved"] if d.get("corrected") or f[1:5] == (old["plan_id"], old["x"], old["y"], old["height"]) else time.time()
     app.db.run("UPDATE gateways SET name=?,plan_id=?,x=?,y=?,height=?,mac=?,moved=? WHERE id=?", *f, moved, gid)
-    return changed(app, user, f"Saved gateway {f[0]}")
+    return changed(app, user, f"Saved {_fixed(app)} {f[0]}")
 
 
 @route("DELETE", r"/api/gateways/([\w-]{1,32})")
@@ -266,8 +291,34 @@ def del_gateway(app, user, q, d, gid):
     with app.db.tx() as c:
         loosen(c, f"gateway:{gid}", g["x"], g["y"])
         c.execute("DELETE FROM gateways WHERE id=?", (gid,))
-        c.execute("UPDATE health SET ended=? WHERE kind='gateway offline' AND ref=? AND ended IS NULL", (time.time(), gid))
-    return changed(app, user, f"Removed gateway {g['name']}")
+        c.execute("UPDATE health SET ended=? WHERE kind IN ('gateway offline','anchor not heard') AND ref=? AND ended IS NULL", (time.time(), gid))
+    return changed(app, user, f"Removed {_fixed(app)} {g['name']}")
+
+
+@route("PUT", r"/api/plans/(\d+)/anchors")
+def spread(app, user, q, d, pid):
+    """Hang the anchors of this plan at equal steps on its two long walls. Those already there are moved, by their number;
+    missing ones are added as planned places."""
+    if not app.engine.anchors:
+        raise Problem("Only anchors can be spread like this.", 404)
+    p, n, height = must(app, "plans", pid), number(d, "number_of_anchors", 2, 40), number(d, "height", 0.2, 20)
+    width, depth = p["w"] * p["m_per_px"], p["h"] * p["m_per_px"]
+    spots = [(x / width, y / depth) for x, y in on_walls(int(n), bool(d.get("pairs")), width, depth)]
+    have = sorted((g for g in app.engine.gateways.values() if g["plan_id"] == p["id"]),
+                  key=lambda g: (int(re.sub(r"\D", "", g["name"]) or 10 ** 6), g["name"]))
+    if used := [g["name"] for g in have[len(spots):] if g["mac"]]:
+        raise Problem(f"That leaves no place for {', '.join(used)}. Remove what you no longer use first.")
+    names = {g["name"] for g in app.engine.gateways.values()}
+    fresh = (name for i in range(1, 1000) if (name := f"Anchor {i}") not in names)
+    with app.db.tx() as c:
+        for g in have[len(spots):]:
+            c.execute("DELETE FROM gateways WHERE id=?", (g["id"],))
+        for i, (x, y) in enumerate(spots):
+            if i >= len(have):
+                c.execute("INSERT INTO gateways(id,name,plan_id,x,y,height) VALUES(?,?,?,?,?,?)", (secrets.token_hex(4), next(fresh), p["id"], x, y, height))
+            elif math.hypot((have[i]["x"] - x) * width, (have[i]["y"] - y) * depth) > .02 or have[i]["height"] != height:
+                c.execute("UPDATE gateways SET x=?,y=?,height=?,moved=? WHERE id=?", (x, y, height, time.time(), have[i]["id"]))
+    return changed(app, user, f"Spread {len(spots)} anchors evenly on {p['name']}")
 
 
 def loosen(c, ref, x, y):
@@ -280,25 +331,32 @@ def loosen(c, ref, x, y):
         c.execute("UPDATE cables SET points=?,from_ref=?,to_ref=? WHERE id=?", (json.dumps(points), *ends, cable["id"]))
 
 
-def equipment_fields(app, d):
+def equipment_fields(app, d, eid=None):
     must(app, "plans", d.get("plan_id"))
-    if d.get("kind") not in ("switch", "power", "pc"):
+    if d.get("kind") not in ("switch", "power", "pc") and not (app.engine.anchors and d.get("kind") == "gateway"):
         raise Problem("Choose a PoE switch, a power point or the tracker PC.")
-    return text(d, "name"), d["plan_id"], d["kind"], number(d, "x", 0, 1), number(d, "y", 0, 1)
+    if d["kind"] == "gateway" and app.db.one("SELECT 1 FROM equipment WHERE kind='gateway' AND id IS NOT ?", eid):
+        raise Problem("One gateway is enough here, and it is on the plan already. Move that one instead.")
+    address = None                      # of the one LoRaWAN gateway
+    if d["kind"] == "gateway" and d.get("address"):
+        address = parser.device_id(d["address"])
+        if not address:
+            raise Problem("The number of a LoRaWAN gateway (EUI) has 16 letters and digits, like A84041FFFF1EB2C3.")
+    return text(d, "name"), d["plan_id"], d["kind"], number(d, "x", 0, 1), number(d, "y", 0, 1), address
 
 
 @route("POST", "/api/equipment")
 def add_equipment(app, user, q, d):
     f = equipment_fields(app, d)
-    eid = app.db.run("INSERT INTO equipment(name,plan_id,kind,x,y) VALUES(?,?,?,?,?)", *f)
+    eid = app.db.run("INSERT INTO equipment(name,plan_id,kind,x,y,address) VALUES(?,?,?,?,?,?)", *f)
     return changed(app, user, f"Added {f[0]}") | {"id": eid}
 
 
 @route("PUT", r"/api/equipment/(\d+)")
 def save_equipment(app, user, q, d, eid):
     must(app, "equipment", eid)
-    f = equipment_fields(app, d)
-    app.db.run("UPDATE equipment SET name=?,plan_id=?,kind=?,x=?,y=? WHERE id=?", *f, eid)
+    f = equipment_fields(app, d, int(eid))
+    app.db.run("UPDATE equipment SET name=?,plan_id=?,kind=?,x=?,y=?,address=? WHERE id=?", *f, eid)
     return changed(app, user, f"Saved {f[0]}")
 
 
@@ -318,6 +376,8 @@ def cable_fields(app, d):
     ends = []
     for key in ("from_ref", "to_ref"):
         table, _, id_ = str(d.get(key) or "").partition(":")
+        if table == "gateway" and app.engine.anchors:
+            raise Problem("Anchors run on their own battery. They need no cable.")
         if table and (table not in ("gateway", "equipment") or
                       must(app, "gateways" if table == "gateway" else "equipment", id_)["plan_id"] != d["plan_id"]):
             raise Problem("A cable can only be plugged into something on the same floor plan.")
@@ -392,9 +452,10 @@ def staff_fields(app, d, sid=None):
     must(app, "roles", d.get("role_id"))
     badge = None
     if d.get("badge"):
-        badge = parser.norm_mac(d["badge"])
+        badge = badge_id(app, d["badge"])
         if not badge:
-            raise Problem("A badge address has 12 letters and digits, like C4:9A:01:22:3B:4F.")
+            raise Problem("Enter the DevEUI of the badge: 16 letters and digits, like 70B3D57ED0001234." if app.engine.anchors else
+                          "A badge address has 12 letters and digits, like C4:9A:01:22:3B:4F.")
         other = app.db.one("SELECT name FROM staff WHERE badge=? AND id IS NOT ?", badge, sid)
         if other:
             raise Problem(f"That badge already belongs to {other['name']}.")
@@ -443,37 +504,28 @@ def pair(app, user, q, d):
 
 @route("GET", "/api/pair")
 def pair_list(app, user, q, d):
-    with app.engine.lock:
-        near = sorted(((r, m) for m, (r, _) in app.engine.pairing.items()), reverse=True)[:6]
-        return {"found": [{"badge": m, "rssi": r, "owner": app.engine.badges.get(m) and
-                           app.engine.staff[app.engine.badges[m]]["name"]} for r, m in near],
-                "left": max(0, round(app.engine.pairing_until - time.time()))}
+    e, now = app.engine, time.time()
+    with e.lock:
+        return {"found": [b | {"owner": e.badges.get(b["badge"]) and e.staff[e.badges[b["badge"]]]["name"]} for b in e.nearby(now)],
+                "left": max(0, round(e.pairing_until - now))}
 
 
 # ---------- teaching, measuring and testing ----------
-def ready(app, gateways):
-    """Recording makes sense only while the gateways send."""
-    e, now = app.engine, time.time()
-    if e.recording:
-        raise Problem("Another recording is running. Wait a few seconds.")
-    gateways = [g for g in gateways if g["mac"]]
-    if not gateways:
-        raise Problem("Place at least one gateway on this plan and enter its address first.")
-    off = [g["name"] for g in gateways if now - e.gw_seen.get(g["id"], 0) > 10]
-    if off:
-        raise Problem(f"No data from {', '.join(off)}. Every gateway must send data while you record. "
-                      "Check its power, network cable and filter.")
+def ready(app, gateways, badge):
+    now = time.time()
+    if why := app.engine.not_ready(list(gateways), badge, now):
+        raise Problem(why)
     return now
 
 
 @route("POST", "/api/spots")
 def teach(app, user, q, d):
     """Listen for ten seconds to a badge that stands on this spot."""
-    p, x, y, badge = must(app, "plans", d.get("plan_id")), number(d, "x", 0, 1), number(d, "y", 0, 1), a_badge(d)
+    p, x, y, s = must(app, "plans", d.get("plan_id")), number(d, "x", 0, 1), number(d, "y", 0, 1), a_badge(app, d)
     zones, gateways, _ = app.engine.on_plan(p["id"])
     if not zone_at(x, y, zones):
         raise Problem("That spot is outside every area. Tap inside the area you are standing in.")
-    app.engine.record(badge, ready(app, gateways), {"kind": "spot", "plan_id": p["id"], "x": x, "y": y})
+    app.engine.record(s["badge"], ready(app, gateways, s["badge"]), {"kind": "spot", "plan_id": p["id"], "x": x, "y": y})
     return {"ok": True}
 
 
@@ -510,7 +562,9 @@ def measure(app, user, q, d):
         app.db.run("INSERT INTO distances(gateway_id,metres,rssi,turned,ts) VALUES(?,?,?,?,?)", g["id"], far, number(d, "rssi", -120, -10), turned, time.time())
         return {"ok": True}
     job = {"kind": "distance", "gateway_id": g["id"], "metres": far, "turned": turned}
-    app.engine.record(a_badge(d), ready(app, [g]), job, number(d, "seconds", 5, 60))
+    badge = a_badge(app, d)["badge"]
+    seconds = max(number(d, "seconds", 5, 90), app.engine.spot_s if app.engine.anchors else 0)
+    app.engine.record(badge, ready(app, [g], badge), job, seconds)
     return {"ok": True}
 
 
@@ -565,8 +619,17 @@ def forecast(app, user, q, d):
     e, pid = app.engine, must(app, "plans", d.get("plan_id"))["id"]
     tried = {str(g.get("id")): (number(g, "x", 0, 1), number(g, "y", 0, 1), number(g, "height", 0.2, 20))
              for g in d.get("gateways") or [] if isinstance(g, dict)}
-    if not tried:
-        return e.forecast(pid)
+    if len(tried) > MOST_TRIED:
+        raise Problem(f"At most {MOST_TRIED} gateways can be tried at once.")
+    if not app.trying.acquire(timeout=30):          # one at a time: it keeps the PC busy that has to follow everyone
+        raise Problem("The PC is still working on another forecast. Try again in a moment.", 429)
+    try:
+        return e.forecast(pid) if not tried else _try(e, pid, tried)
+    finally:
+        app.trying.release()
+
+
+def _try(e, pid, tried):
     with e.lock:
         zones, gateways, spots = e.on_plan(pid)
         gateways = [g | dict(zip(("x", "y", "height"), tried.pop(g["id"], (g["x"], g["y"], g["height"])))) for g in gateways]
@@ -574,21 +637,39 @@ def forecast(app, user, q, d):
         spots = [s | {"vec": {g: v for g, v in s["vec"].items() if g not in elsewhere}} for s in spots]
         gateways += [{"id": k, "x": x, "y": y, "height": height, "at_1m": None, "loss": None} for k, (x, y, height) in tried.items()]
         plan, badge = e.plans[pid], e.conf["badge_height"]
-    return SignalMap(plan, zones, gateways, spots, badge).forecast()
+    return SignalMap(plan, zones, gateways, spots, badge, **e.radio()).forecast()
 
 
 @route("POST", "/api/test")
 def start_test(app, user, q, d):
-    badge = a_badge(d)
-    ready(app, app.engine.gateways.values())
-    app.engine.start_test(badge, time.time())
+    s = a_badge(app, d)
+    if s["kind"] == "person" and not on_shift(s, time.time()):
+        raise Problem(f"{s['name']} is off duty, so that badge is not followed. Wear the badge of somebody on duty, or one that belongs to an item.")
+    app.engine.start_test(s["badge"], ready(app, app.engine.gateways.values(), s["badge"]))
+    app.db.log(user["username"], f"Started a walk test with the badge of {s['name']}")
     return {"ok": True}
+
+
+@route("PUT", "/api/learning")
+def learning(app, user, q, d):
+    """Turn getting better by itself on or off. What was learned stays, but does not count while it is off."""
+    on = bool(d.get("on"))
+    app.db.put("learn", on)
+    return changed(app, user, "Turned self-training on" if on else "Turned self-training off")
+
+
+@route("DELETE", r"/api/learning/(\d+)")
+def unlearn(app, user, q, d, pid):
+    p = must(app, "plans", pid)
+    app.db.run("DELETE FROM learned WHERE plan_id=?", pid)
+    app.engine.trainer.forget(int(pid))
+    return changed(app, user, f"Threw away what self-training had learned on {p['name']}")
 
 
 @route("PUT", "/api/test")
 def test_says(app, user, q, d):
-    if d.get("zone_id") is not None:
-        must(app, "zones", d["zone_id"])
+    if d.get("zone_id") is not None and must(app, "zones", d["zone_id"])["private"]:
+        raise Problem("Nobody is followed in that area, so it is not part of the test. Tap Pause while you are in there.")
     app.engine.test_says(d.get("zone_id"), time.time())
     return {"ok": True}
 
@@ -596,11 +677,7 @@ def test_says(app, user, q, d):
 @route("DELETE", "/api/test")
 def end_test(app, user, q, d):
     """Stop the walk test. With ?keep=1 its result goes on record."""
-    rows, app.engine.test = app.engine.test_result(), None
-    if q.get("keep") and rows:
-        app.db.run("INSERT INTO tests(ts,who,result) VALUES(?,?,?)", time.time(), user["username"], json.dumps(rows))
-        app.db.log(user["username"], "Finished a walk test")
-    return {"ok": True, "result": rows}
+    return {"ok": True, "result": app.engine.end_test(time.time(), user["username"], bool(q.get("keep")))}
 
 
 @route("GET", r"/api/signals/(\d+)")
@@ -697,6 +774,59 @@ def messages(app, user, q, d):
     return app.monitor(time.time())
 
 
+@route("GET", "/api/available", "admin")
+def available(app, user, q, d):
+    """How gateways reach this program, and those that try to but are not connected yet."""
+    conf, link = app.mqtt_conf(), app.link
+    return {"mqtt": conf | {"password": "", "has_password": bool(conf["password"])}, "state": app.mqtt_state(),
+            "waiting": link.available(time.time()) if isinstance(link, mqtt.Receiver) else [],
+            "senders": app.db.all("SELECT who,name,ts FROM senders ORDER BY name")}
+
+
+@route("POST", "/api/available", "admin")
+def accept(app, user, q, d):
+    """From now on, what this gateway sends over MQTT counts. Returns its address, to put it on the plan with."""
+    who = str(d.get("who"))
+    w = isinstance(app.link, mqtt.Receiver) and app.link.waiting.get(who)
+    if not w:
+        raise Problem("That gateway is not waiting any more. Check that it is on, and wait until it is listed again.")
+    app.db.run("INSERT OR REPLACE INTO senders(who,name,ts) VALUES(?,?,?)", who, w["name"], time.time())
+    app.senders = app.senders | {who: w}
+    app.link.waiting.pop(who, None)
+    return changed(app, user, f"Connected {w['name']} by MQTT") | {"gateway": w["gateway"]}
+
+
+@route("DELETE", r"/api/senders/([0-9a-f]{64})", "admin")
+def forget(app, user, q, d, who):
+    s = app.db.one("SELECT * FROM senders WHERE who=?", who)
+    if not s:
+        raise Problem("That one is not connected any more.", 404)
+    app.db.run("DELETE FROM senders WHERE who=?", who)
+    app.senders = {w: v for w, v in app.senders.items() if w != who}
+    return changed(app, user, f"Disconnected {s['name']} from MQTT")
+
+
+@route("PUT", "/api/mqtt", "admin")
+def save_mqtt(app, user, q, d):
+    if d.get("mode") not in ("off", "receive", "read"):
+        raise Problem("Choose how messages come in by MQTT.")
+    old, new = app.mqtt_conf(), {"mode": d["mode"], "port": int(number(d, "port", 1, 65535)), "tls": bool(d.get("tls"))}
+    new |= {"host": text(d, "host", 200, need=d["mode"] == "read"), "topic": text(d, "topic", 200, need=d["mode"] == "read") or mqtt.TOPIC,
+            "user": text(d, "user", 200, need=False)}
+    if new["host"] and not re.fullmatch(r"[\w.:-]+", new["host"]):
+        raise Problem("Enter the broker as a name or an IP address only, like 192.168.1.10.")
+    levels = new["topic"].split("/")
+    if any("#" in v and (v != "#" or i < len(levels) - 1) or "+" in v and v != "+" for i, v in enumerate(levels)):
+        raise Problem("In a topic, + stands for one whole part and # for everything at the end, like /gw/pub/+.")
+    # A saved password never goes back to the dashboard, and never to another broker than the one it was entered for.
+    same = (old["host"], old["port"], old["user"]) == (new["host"], new["port"], new["user"])
+    new["password"] = str(d.get("password") or "")[:200] or (old["password"] if same and not d.get("no_password") else "")
+    app.db.put("mqtt", new)
+    app.mqtt_on()
+    return changed(app, user, {"off": "Turned MQTT off", "receive": f"Let gateways connect by MQTT on port {new['port']}",
+                               "read": f"Read from the MQTT broker {new['host']}:{new['port']}"}[new["mode"]])
+
+
 @route("PUT", "/api/settings", "admin")
 def settings(app, user, q, d):
     url = text(d, "phone_alert_url", 300, need=False)
@@ -706,6 +836,8 @@ def settings(app, user, q, d):
            "keep_location_days": number(d, "keep_location_days", 1, 365), "keep_violation_days": number(d, "keep_violation_days", 1, 1095),
            "gateway_offline_s": number(d, "gateway_offline_s", 15, 3600), "badge_missing_s": number(d, "badge_missing_s", 60, 7200),
            "badge_height": number(d, "badge_height", 0.2, 2.5)}
+    if app.engine.anchors:
+        new |= {"report_every_s": number(d, "report_every_s", 1, 600), "anchor_power": number(d, "anchor_power", -40, 10)}
     for k, v in new.items():
         app.db.put(k, v)
     return changed(app, user, "Changed settings")

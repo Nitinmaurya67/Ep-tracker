@@ -4,10 +4,16 @@ The plan is cut into small squares. For each square and gateway the map holds th
 distance ("signal at 1 m" and "loss with distance"), then corrected by the spots where somebody stood while teaching.
 Following a badge means keeping, for every square, how likely it is that the badge is there. Each second people may have
 walked a little, and every gateway's message makes some squares more likely and others less.
+
+The wearer's own body is the largest disturbance: from behind, a badge on the chest is many decibels weaker. Which way somebody
+faces is not known, so every direction is tried, and those count that explain all gateways together.
 """
 import math
 import random
+import struct
 from collections import defaultdict, namedtuple
+from functools import lru_cache
+from itertools import repeat
 from operator import add, itemgetter, mul
 
 AT_1M, LOSS = -59.0, 2.5            # used until a gateway is measured: signal at 1 m, and how fast it fades
@@ -17,9 +23,15 @@ GATEWAY_M, BADGE_M = 2.8, 1.2       # usual heights above the floor
 SILENT = -100.0                     # stands for "this gateway does not hear the badge"
 CUT_DB = -95.0                      # weaker signals are not received
 CELL_M, MOST_CELLS = 1.0, 400       # size of a square; bigger squares on big plans, to keep up with many people
+MOST_NEAR = 4 * MOST_CELLS          # squares to look at while making the map, whatever the shape of the areas
+MOST_WORK = 2_000_000               # squares x gateways x areas x tries in one forecast: a few seconds on a slow PC
 ECHO_DB, ERROR_DB = 4.5, 3.0        # spread of single signals in one spot; error of the map itself (furniture, guests, body)
 CLIP_DB = 18.0                      # one odd reading can never count for more than this
 TRUST = 0.45                        # consecutive seconds are not independent, so each counts for less
+MISSED = 0.02                       # chance that a gateway close by hears nothing all the same
+HEADINGS, BODY_DB = 8, 12.0         # directions to try; what the wearer's body takes away from behind, against in front
+FINE, FILL = 0.05, 255              # see _tables: size of one step, and the byte that never counts
+LOOK_DB, LEVEL_DB, LOCAL_DB = 5.0, 3.0, 3.0     # learned: error of one look; how far a gateway may be off everywhere, and in one place
 STRENGTHS = -4, 0, 4                # badges differ: try "weaker", "normal" and "stronger" and keep what fits
 BADGE_DB = 2.5                      # usual difference between two badges
 WALK = 0.6                          # chance that somebody walks on to a neighbouring square during a second
@@ -78,15 +90,22 @@ def zone_at(x, y, zones):
     return min(hits, key=lambda z: area(z["points"])) if hits else None
 
 
-def _table(readings):
-    """[measured][expected] in whole -dBm: how well they go together, for a message with this many signals."""
-    var = ECHO_DB ** 2 / readings + ERROR_DB ** 2
-    return [[math.exp(-TRUST * min((a - b) ** 2, CLIP_DB ** 2) / (2 * var)) for b in range(128)] for a in range(128)]
+@lru_cache
+def _tables(missed):
+    """How badly a signal goes together with what a square should give, in steps of FINE (natural logarithm). In whole -dBm:
+    [number of signals - 1][measured], and {strength: ...} for hearing nothing at all. Each is a table for bytes.translate(),
+    which looks up all squares at once: byte `expected` in, byte `badness` out."""
+    def table(badness):
+        return bytes(min(254, round(badness(b) / FINE)) for b in range(128)) + bytes(128)
+
+    def match(readings):
+        var = ECHO_DB ** 2 / readings + ERROR_DB ** 2
+        return [table(lambda b: min((a - b) ** 2, CLIP_DB ** 2) / (2 * var)) for a in range(128)]
+    return [match(n) for n in (1, 2, 3)], \
+        {s: table(lambda b: -math.log(max(missed, 0.5 * math.erfc((s - b - CUT_DB) / 5.5 / math.sqrt(2))))) for s in STRENGTHS}
 
 
-MATCH = [_table(n) for n in (1, 2, 3)]
-# [strength][expected -dBm]: chance that a gateway hears nothing at all
-UNHEARD = {s: [max(0.02, 0.5 * math.erfc((s - b - CUT_DB) / 5.5 / math.sqrt(2))) ** TRUST for b in range(128)] for s in STRENGTHS}
+CHANCE = [math.exp(-FINE * i) for i in range(1 << 16)]
 
 
 Steps = namedtuple("Steps", "start stay enter leave")     # how people of one role move over the squares
@@ -117,9 +136,13 @@ def _solve(matrix, columns):
 class SignalMap:
     """One plan: its squares, the area each belongs to, and the signal every gateway should get from there."""
 
-    def __init__(self, plan, zones, gateways, spots, badge_m=BADGE_M):
+    def __init__(self, plan, zones, gateways, spots, badge_m=BADGE_M, trust=TRUST, missed=MISSED, jump=JUMP, at_1m=AT_1M, body=BODY_DB,
+                 learned=None, one_look=60):
         """plan: w, h (pixels), m_per_px. zones, gateways and spots have positions as fractions of the picture; gateways may
-        have their own at_1m and loss. spots: {x, y, vec: {gateway id: average signal}}."""
+        have their own at_1m and loss. spots: {x, y, vec: {gateway id: average signal}}. learned: see learn.Seen.merged(); so many
+        of its looks are worth one, because people stay where they are."""
+        self.match, self.unheard = _tables(missed)
+        self.at_1m, self.jump, self.body, self.trust = at_1m, jump, body, trust
         self.width, self.height = plan["w"] * plan["m_per_px"], plan["h"] * plan["m_per_px"]
         self.gateways, self.above = gateways, {g["id"]: g["height"] - badge_m for g in gateways}
         self.walled = {z["id"] for z in zones if not z["open"]}
@@ -127,16 +150,19 @@ class SignalMap:
         self.spots = [{"x": s["x"] * self.width, "y": s["y"] * self.height, "vec": s["vec"],
                        "zone": (zone_at(s["x"], s["y"], zones) or {"id": None})["id"]} for s in spots]
         covered = sum(area([(x * self.width, y * self.height) for x, y in z["points"]]) for z in zones)
-        self.size = size = max(CELL_M, math.sqrt(covered / MOST_CELLS))
-        self.nx, self.ny = max(1, math.ceil(self.width / size)), max(1, math.ceil(self.height / size))
+        size = max(CELL_M, math.sqrt(covered / MOST_CELLS))
+        # Only squares near an area are looked at, so a large plan with a few small areas is no more work than a small plan.
+        # Thin, slanting or crossed outlines can still be near far more squares than they cover: then the squares grow.
+        while (near := self._near(zones, size)) is None:
+            size *= 1.25
+        self.size = size
         cells = []                      # (column, row, zone id) of the squares that belong to an area
-        for j in range(self.ny):
-            for i in range(self.nx):
-                hits = [z["id"] for z in (zone_at((i + a) * size / self.width, (j + b) * size / self.height, zones)
-                                          for a in (.1, .5, .9) for b in (.1, .5, .9)) if z]
-                if hits:                # the area that fills most of it; the middle decides a tie
-                    middle = zone_at((i + .5) * size / self.width, (j + .5) * size / self.height, zones)
-                    cells.append((i, j, max(set(hits), key=lambda z: (hits.count(z), bool(middle) and middle["id"] == z, -z))))
+        for i, j in near:
+            hits = [z["id"] for z in (zone_at((i + a) * size / self.width, (j + b) * size / self.height, zones)
+                                      for a in (.1, .5, .9) for b in (.1, .5, .9)) if z]
+            if hits:                    # the area that fills most of it; the middle decides a tie
+                middle = zone_at((i + .5) * size / self.width, (j + .5) * size / self.height, zones)
+                cells.append((i, j, max(set(hits), key=lambda z: (hits.count(z), bool(middle) and middle["id"] == z, -z))))
         for z in zones:                 # an area too small to fill most of any square still gets one
             if not any(c[2] == z["id"] for c in cells):
                 cx, cy = (sum(p[k] for p in z["points"]) / len(z["points"]) for k in (0, 1))
@@ -149,8 +175,23 @@ class SignalMap:
         self.members = {z["id"]: [k for k, c in enumerate(cells) if c[2] == z["id"]] for z in zones}
         self.members = {z: m for z, m in self.members.items() if m}
         self._prepare_walking()
+        self.learned, self.one_look = learned or {}, one_look
         self.expect = self._expect()                # gateway id: [whole -dBm to expect in every square]
         self.expected = None                        # see Engine.forecast
+        self._turned = {}
+
+    def _near(self, zones, size):
+        """The (column, row) of every square of this size that an area may touch, or None if those are too many."""
+        self.nx, self.ny = max(1, math.ceil(self.width / size)), max(1, math.ceil(self.height / size))
+        boxes, count = [], 0
+        for z in zones:
+            columns, rows = (range(max(0, int(min(v) / size)), min(n, int(max(v) / size) + 1)) for v, n in (
+                ([p[0] * self.width for p in z["points"]], self.nx), ([p[1] * self.height for p in z["points"]], self.ny)))
+            boxes.append((columns, rows))
+            count += len(columns) * len(rows)
+        if count > MOST_NEAR + 9 * len(zones):
+            return None
+        return sorted({(i, j) for columns, rows in boxes for j in rows for i in columns}, key=lambda c: (c[1], c[0]))
 
     # ---------- people walk ----------
     def _prepare_walking(self):
@@ -176,8 +217,8 @@ class SignalMap:
             total = sum(usual)
             root = [math.sqrt(u / total) for u in usual]
             flow = self._neighbours(root)
-            self._steps[key] = Steps([r * r for r in root], [max(0.0, 1 - WALK * f / r) * (1 - JUMP) for f, r in zip(flow, root)],
-                                     [WALK * r * (1 - JUMP) for r in root], [1 / r for r in root])
+            self._steps[key] = Steps([r * r for r in root], [max(0.0, 1 - WALK * f / r) * (1 - self.jump) for f, r in zip(flow, root)],
+                                     [WALK * r * (1 - self.jump) for r in root], [1 / r for r in root])
         return self._steps[key]
 
     def _neighbours(self, values):
@@ -201,7 +242,7 @@ class SignalMap:
             return g["at_1m"], g["loss"]
         near = [(self.distance(g, s["x"], s["y"]), s["vec"][g["id"]] + self.walls(g, s["zone"])) for s in self.spots
                 if s["vec"].get(g["id"], SILENT) > SILENT]
-        a, n = (fit(near, firm=30.0) if near else None) or (AT_1M - 6, LOSS)    # 6 dB: half of the wearer's body, on average
+        a, n = (fit(near, firm=30.0) if near else None) or (self.at_1m - 6, LOSS)    # 6 dB: half of the wearer's body, on average
         return a, min(LOSS_RANGE[1], max(LOSS_RANGE[0], n))
 
     def _expect(self):
@@ -229,7 +270,42 @@ class SignalMap:
             near = [[alike(x, y, z, s) for s in spots] for x, y, z in zip(self.x, self.y, self.zone)]
             for (gid, row), hill in zip(plain.items(), hills):
                 rows[gid] = [v + sum(map(mul, hill, w)) for v, w in zip(row, near)]
+        self._add_learned(rows)
         return {gid: bytes(min(120, max(0, round(-v))) for v in row) for gid, row in rows.items()}
+
+    def _add_learned(self, rows):
+        """Correct what to expect by what everyday signals have shown, less where a spot was taught."""
+        def alike(a, b):
+            return LEVEL_DB ** 2 + LOCAL_DB ** 2 * math.exp(-math.hypot(a[0] - b[0], a[1] - b[1], 0 if a[2] == b[2] else BORDER_M) / HILL_M)
+        squares, near = list(zip(self.x, self.y, self.zone)), {}
+        for gid, blocks in self.learned.items():
+            if gid not in rows:
+                continue
+            row, at, off, error = rows[gid], [], [], []
+            points = [(x * self.width, y * self.height, z, mean, LOOK_DB ** 2 * self.one_look / looks) for x, y, z, looks, mean in blocks if z in self.members]
+            points += [(s["x"], s["y"], s["zone"], s["vec"][gid], SPOT_DB ** 2) for s in self.spots if s["vec"].get(gid, SILENT) > SILENT]
+            for x, y, z, mean, var in points:
+                p = round(x, 1), round(y, 1), z
+                if p not in near:
+                    near[p] = min(self.members.get(z) or range(self.n), key=lambda k: (self.x[k] - x) ** 2 + (self.y[k] - y) ** 2), [alike(p, q) for q in squares]
+                at.append(p)
+                off.append(mean - row[near[p][0]])
+                error.append(var)
+            if at:
+                [hill] = _solve([[alike(p, q) + (error[i] if i == j else 0) for j, q in enumerate(at)] for i, p in enumerate(at)], [off])
+                rows[gid] = list(map(add, row, map(sum, zip(*(map(a.__mul__, near[p][1]) for a, p in zip(hill, at))))))
+
+    def turned(self, gid, body):
+        """[per direction somebody may face: what to expect in every square], with a byte FILL after each. body: decibels."""
+        if (gid, body) not in self._turned:
+            g, row = next(g for g in self.gateways if g["id"] == gid), self.expect[gid]
+            to = [math.atan2(g["y"] * self.height - y, g["x"] * self.width - x) for x, y in zip(self.x, self.y)]
+            rows = []
+            for h in range(HEADINGS if body else 1):
+                rows.append(bytearray([FILL]) * (2 * self.n))
+                rows[-1][::2] = bytes(min(127, max(0, round(v - body / 2 * math.cos(a - 2 * math.pi * h / HEADINGS)))) for v, a in zip(row, to))
+            self._turned[gid, body] = [bytes(r) for r in rows]
+        return self._turned[gid, body]
 
     # ---------- following a badge ----------
     def begin(self, steps, strength=None):
@@ -240,26 +316,43 @@ class SignalMap:
             share = [0.9 * old + 0.1 * q for old, q in zip(strength, share)]
         return [[v * q for v in steps.start] for q in share]
 
-    def follow(self, belief, steps, vec, count):
-        """One second later. belief: [per strength: [chance per square]]; vec: {gateway id: signal, SILENT, or missing if
-        nothing is known}; count: {gateway id: number of signals behind it}. Returns the new belief, or None without evidence."""
-        known = [(self.expect[g], v, count.get(g, 1)) for g, v in vec.items() if g in self.expect]
-        if not known:
-            return None
+    def _walk(self, belief, steps):
+        """Where everybody may be one second later."""
         out, drift = [], [STRENGTH_DRIFT * sum(b) for b in belief]
-        for i, (strength, b) in enumerate(zip(STRENGTHS, belief)):
+        for i, b in enumerate(belief):
             share = sum(b) or 1e-9
-            anywhere = JUMP * share                             # lost track, or came in through a door we do not know
+            anywhere = self.jump * share                             # lost track, or came in through a door we do not know
             moved = map(add, map(mul, b, steps.stay), map(mul, self._neighbours(list(map(mul, b, steps.leave))), steps.enter))
             grown = 1 - STRENGTH_DRIFT + (sum(drift) - drift[i]) / max(1, len(drift) - 1) / share
-            moved = [v * grown + anywhere * w for v, w in zip(moved, steps.start)]
-            fits = [map(MATCH[min(c, 3) - 1][min(127, max(0, round(strength - v)))].__getitem__, row) if v > SILENT else
-                    map(UNHEARD[strength].__getitem__, row) for row, v, c in known]
-            out.append(list(map(math.prod, zip(moved, *fits))))
+            out.append([v * grown + anywhere * w for v, w in zip(moved, steps.start)])
+        return out
+
+    def follow(self, belief, steps, vec, count, seconds=1, body=None):
+        """So many seconds later. belief: [per strength: [chance per square]]; vec: {gateway id: signal, SILENT, or missing if
+        nothing is known}; count: {gateway id: number of signals behind it}; body: 0 for a badge that nobody wears.
+        Returns the new belief, or None without evidence."""
+        return self.weigh(belief, steps, vec, count, seconds, body)[0]
+
+    def weigh(self, belief, steps, vec, count, seconds=1, body=None):
+        """The same, and how likely these signals were, going by all that was known before (natural logarithm)."""
+        body = self.body if body is None else body
+        known = [(self.turned(g, body), v, count.get(g, 1)) for g, v in vec.items() if g in self.expect][:250]
+        if not known:
+            return None, 0.0
+        for _ in range(seconds):
+            belief = self._walk(belief, steps)
+        out, headings, lanes = [], range(HEADINGS if body else 1), struct.Struct(f"<{self.n}H").unpack
+        for strength, moved in zip(STRENGTHS, belief):
+            heard = [(rows, self.match[min(c, 3) - 1][min(127, max(0, round(strength - v)))] if v > SILENT else self.unheard[strength])
+                     for rows, v, c in known]
+            # All squares at once: a square is two bytes of one very long number, so adding the numbers adds up every square.
+            bad = [sum(int.from_bytes(rows[h].translate(table), "little") for rows, table in heard) for h in headings]
+            chances = [map(CHANCE.__getitem__, lanes(b.to_bytes(2 * self.n, "little"))) for b in bad]
+            out.append(list(map(mul, moved, map(pow, map(sum, zip(*chances)), repeat(self.trust)))))
         total = sum(map(sum, out))
         if total <= 0:
-            return self.begin(steps)
-        return [[v / total for v in b] for b in out]
+            return self.begin(steps), -700.0
+        return [[v / total for v in b] for b in out], math.log(total / sum(map(sum, belief))) - self.trust * math.log(len(headings))
 
     def places(self, belief):
         """{area id: chance}"""
@@ -287,6 +380,7 @@ class SignalMap:
         if not self.members:
             return {}
         rng, start, out = random.Random(seed), self.steps().start, {}
+        tries = max(10, min(tries, MOST_WORK // (self.n * len(self.members) * max(1, len(self.expect)))))
         fits = [[math.exp(-(a - b) ** 2 / (2 * STANDING_DB ** 2)) for b in range(128)] for a in range(128)]
         unheard = {s: [max(0.02, 0.5 * math.erfc((s - b - CUT_DB) / STANDING_DB / math.sqrt(2))) for b in range(128)] for s in STRENGTHS}
         share = [math.exp(-s * s / (2 * BADGE_DB ** 2)) for s in STRENGTHS]

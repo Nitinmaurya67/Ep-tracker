@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -15,6 +16,19 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 TASK = "Staff tracker"
+
+
+def address():
+    """This PC's address in the local network. A PC with Hyper-V, WSL or Docker has more than one: the one that leads out counts."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))         # sends nothing, only picks the way
+            return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "SERVER-ADDRESS"
 
 
 def only_one(folder):
@@ -61,22 +75,27 @@ class Log:
 
 
 def backup(data, folder):
-    """Copy the database and floor plans. Safe while the tracker is running, unlike copying the files by hand."""
-    source = Path(data) / "tracker.db"
-    if not source.is_file():
+    """Copy the database and floor plans, also those of the lab. Safe while the tracker is running, unlike copying by hand."""
+    if not (Path(data) / "tracker.db").is_file():
         raise SystemExit(f"There is nothing to back up yet in {data}.")
     to = Path(folder) / time.strftime("staff-tracker-%Y-%m-%d-%H%M%S")
+    _copy(Path(data), to)
+    if (Path(data) / "lab" / "tracker.db").is_file():
+        _copy(Path(data) / "lab", to / "lab")
+    print(f"Backed up to {to}")
+    return to
+
+
+def _copy(data, to):
     to.mkdir(parents=True)
-    a, b = sqlite3.connect(source), sqlite3.connect(to / "tracker.db")
+    a, b = sqlite3.connect(data / "tracker.db"), sqlite3.connect(to / "tracker.db")
     try:
         a.backup(b)
     finally:
         a.close()
         b.close()
-    if (Path(data) / "plans").is_dir():
-        shutil.copytree(Path(data) / "plans", to / "plans")
-    print(f"Backed up to {to}")
-    return to
+    if (data / "plans").is_dir():
+        shutil.copytree(data / "plans", to / "plans")
 
 
 # ---------- start with Windows ----------

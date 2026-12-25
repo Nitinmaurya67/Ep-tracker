@@ -91,12 +91,12 @@ def prepare(db):
     return world.open()
 
 
-def invent_past(db, rng, hours=3):
+def invent_past(db, rng, hours=3, staff=STAFF):
     """Something to look at in the reports and the movement history right after the demo starts."""
     now, zones, found = time.time(), {z["name"]: z for z in db.all("SELECT * FROM zones")}, []
     rules = {(r["role_id"], r["zone_id"]): r for r in db.all("SELECT * FROM rules")}
     with db.tx() as c:
-        for s, (_, role, places) in zip(db.all("SELECT * FROM staff WHERE kind='person' ORDER BY id"), STAFF):
+        for s, (_, role, places) in zip(db.all("SELECT * FROM staff WHERE kind='person' ORDER BY id"), staff):
             t, last = now - hours * 3600 + rng.uniform(0, 120), None
             while t < now - 60:
                 options = {p: w for p, w in places.items() if p != last}
@@ -112,14 +112,25 @@ def invent_past(db, rng, hours=3):
                     found.append((s["id"], s["name"], role, z["id"], z["name"], "Not allowed here", t, t + wait, end, end))
                 t = end
         for i, v in enumerate(sorted(found, key=lambda v: v[6])):
-            told = [("demo", v[7] + 90, *(("genuine", None), ("permitted", "Carried chairs outside"), ("false alarm", None))[i % 3])]
+            told = [("demo", v[7] + 90, *(("genuine", None), ("permitted", "Asked first"), ("false alarm", None))[i % 3])]
             c.execute("INSERT INTO violations(staff_id,staff_name,role_name,zone_id,zone_name,reason,started,alerted,last_seen,ended,"
                       "ack_by,ack_at,outcome,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (*v, *(told[0] if i < len(found) - 3 else (None,) * 4)))
 
 
+SPARE_GATEWAY, SPARE_BADGE = "b2c3d4e5f601", "c0a1b2c3d4e5"      # to try "Connect" with: on no plan, worn by nobody
+
+
 def run(app, port, world):
     rng = random.Random()
+    first = next(iter(simulator.GATEWAYS))
+    device = {"type": "Raw Data", "mac": SPARE_BADGE}
+
+    def send(gateway, items):
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ingest/{app.key}/{gateway}", json.dumps(items).encode()), timeout=3).close()
+        except OSError:
+            pass
     walkers = [simulator.Walker(f"d{i:011x}", dict(s[2]), rng, stay=(25, 90)) for i, s in enumerate(STAFF)] + \
         [simulator.Thing(f"e{i:011x}", dict(places), rng, stay=(90, 400), speed=0.7) for i, (_, places) in enumerate(ITEMS)]
     uploads = simulator.Uploads(rng, world)
@@ -132,11 +143,8 @@ def run(app, port, world):
                 w.step(1)
             for at, g, heard in uploads.second(t, walkers):
                 time.sleep(max(0, at - time.time()))
-                items = [{"type": "Raw Data", "mac": mac, "rssi": r} for mac, r in heard]
-                try:
-                    urllib.request.urlopen(urllib.request.Request(
-                        f"http://127.0.0.1:{port}/ingest/{app.key}/{g}", json.dumps(items).encode()), timeout=3).close()
-                except OSError:
-                    pass
+                send(g, [{"type": "Raw Data", "mac": mac, "rssi": r} for mac, r in heard] + [device | {"rssi": rng.randint(-46, -40)}] * (g == first))
+            if int(t) % 5 == 0:
+                send(SPARE_GATEWAY, [])
             time.sleep(max(0, t - time.time()))
     threading.Thread(target=loop, daemon=True).start()

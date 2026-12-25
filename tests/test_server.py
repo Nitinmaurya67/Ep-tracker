@@ -256,6 +256,8 @@ class Api(unittest.TestCase):
         code, r = self.call("PUT", "/api/plans/1", {"m_per_px": 9})
         self.assertEqual(code, 400)
         self.assertIn("1.8e+04 m wide", r["error"])
+        self.db.run("UPDATE plans SET w=100,h=20000 WHERE id=1")            # what counts is the longer side
+        self.assertIn("m long", self.call("PUT", "/api/plans/1", {"m_per_px": 5})[1]["error"])
         self.assertEqual(self.call("PUT", "/api/plans/1", {"name": "Block A"})[0], 200)
         self.assertEqual((plan()["name"], plan()["m_per_px"]), ("Block A", .02))
 
@@ -342,8 +344,22 @@ class Api(unittest.TestCase):
             e.heard("a00000000006", [(m, r, None) for m, r in found], start + i)
             e.tick(start + i)
 
+    def test_only_badges_of_people_who_know_are_listened_to(self):
+        self.sign_in()
+        gid = self.call("POST", "/api/gateways", TERRACE)[1]["id"]
+        self.app.engine.heard("a00000000006", [], time.time())
+        jobs = (("/api/spots", {"plan_id": 1, "x": .75, "y": .7}), ("/api/distances", {"gateway_id": gid, "metres": 2, "seconds": 5}), ("/api/test", {}))
+        tell = lambda: [self.call("POST", path, body | {"badge": BADGE})[1].get("error", "") for path, body in jobs]
+        self.assertTrue(all("Staff page first" in e for e in tell()), tell())            # a guest's phone, for example
+        self.call("POST", "/api/staff", self.staff(notice_date=None))
+        self.assertTrue(all("no written notice" in e for e in tell()), tell())
+        self.assertIsNone(self.app.engine.recording or self.app.engine.test)
+        self.call("PUT", "/api/staff/1", self.staff(days=str(date.today().isoweekday() % 7 + 1), shift_end="00:01"))
+        self.assertIn("is off duty", self.call("POST", "/api/test", {"badge": BADGE})[1]["error"])
+
     def test_teach_a_spot(self):
         self.sign_in()
+        self.call("POST", "/api/staff", self.staff())
         self.call("POST", "/api/gateways", TERRACE)
         spot = {"plan_id": 1, "x": .75, "y": .7, "badge": BADGE}
         code, r = self.call("POST", "/api/spots", spot)              # the gateway is on the plan but sends nothing
@@ -392,6 +408,7 @@ class Api(unittest.TestCase):
 
     def test_measuring_a_distance_with_a_badge(self):
         self.sign_in()
+        self.call("POST", "/api/staff", self.staff())
         gid = self.call("POST", "/api/gateways", TERRACE)[1]["id"]
         self.app.engine.heard("a00000000006", [], time.time())
         self.assertEqual(self.call("POST", "/api/distances", {"gateway_id": gid, "metres": 2, "badge": BADGE, "seconds": 5})[0], 200)
@@ -410,14 +427,21 @@ class Api(unittest.TestCase):
         better = self.call("POST", "/api/forecast", {"plan_id": 1, "gateways": new + [{"id": gid, "x": .78, "y": .6, "height": 2.8}]})[1]
         self.assertGreater(better[desk]["right"] + better[dining]["right"], now[desk]["right"] + now[dining]["right"] + .2)
         self.assertEqual(self.call("POST", "/api/forecast", {"plan_id": 1})[1], now)                 # trying changes nothing
+        many = [{"id": f"n{i}", "x": .5, "y": .5, "height": 2.8} for i in range(61)]
+        self.assertEqual(self.call("POST", "/api/forecast", {"plan_id": 1, "gateways": many})[0], 400)
+        self.assertFalse(self.app.trying.locked())
 
     def test_walk_test(self):
         self.sign_in()
+        self.call("POST", "/api/staff", self.staff())
         self.call("POST", "/api/gateways", TERRACE)
         self.app.engine.heard("a00000000006", [], time.time())
         self.assertEqual(self.call("POST", "/api/test", {"badge": "x"})[0], 400)
         self.assertEqual(self.call("POST", "/api/test", {"badge": BADGE})[0], 200)
+        self.assertIn("Started a walk test with the badge of Asha", [x["what"] for x in self.call("GET", "/api/audit")[1]])
         self.assertEqual(self.call("PUT", "/api/test", {"zone_id": 99})[0], 404)
+        self.assertIn("Pause", self.call("PUT", "/api/test", {"zone_id": self.zones["Restrooms"]["id"]})[1]["error"])
+        self.assertEqual(self.call("PUT", "/api/test", {"zone_id": None})[0], 200)
         self.assertEqual(self.call("PUT", "/api/test", {"zone_id": self.zones["Outdoor seating"]["id"]})[0], 200)
         self.listen(20, (BADGE, -70))
         self.assertEqual(self.app.engine.snapshot(time.time())["test"]["rows"]["Outdoor seating"][:2], [15, 15])

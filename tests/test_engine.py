@@ -1,11 +1,12 @@
 import json
 import math
+import re
 import time
 import unittest
 
 from tracker import parser, seed
 from tracker.db import DB
-from tracker.engine import SPOT_S, WALKING_S, Engine, on_shift
+from tracker.engine import FORGOTTEN_S, SPOT_S, WALKING_S, Engine, on_shift
 from tracker.locate import SILENT, expected, metres, zone_at
 
 T0 = time.mktime((2026, 1, 5, 10, 0, 0, 0, 0, -1))       # a Monday, 10:00
@@ -74,7 +75,8 @@ class Rules(Base):
         quick, normal, careful = (delay(0, level) for level in ("quick", "normal", "careful"))
         self.assertLessEqual(quick, normal)
         self.assertLess(normal, careful)
-        self.assertGreater(delay(1, "quick"), 15)         # no wall in between: wait until it is clear
+        self.assertGreater(delay(1, "quick"), quick + 4)          # no wall in between: wait until it is clear
+        self.assertGreater(delay(1, "normal"), normal + 4)
 
     def test_short_visits(self):
         self.stand("Dining area", 50)                     # one minute allowed
@@ -621,6 +623,30 @@ class WalkTest(Base):
         self.assertEqual(self.e.test_result()["Bar"], [5, 0, {"Kitchen": 5}])
         self.assertEqual(self.e.snapshot(self.t)["test"]["shown"], self.z["Kitchen"])
 
+    def test_private_areas_are_left_out(self):
+        self.e.start_test(BADGE, self.t)
+        self.e.test_says(self.z["Restrooms"], self.t)
+        self.stand("Restrooms", WALKING_S + 10)
+        self.assertEqual((self.e.test_result(), self.e.snapshot(self.t)["test"]["shown"]), ({}, None))
+        self.e.test_says(self.z["Kitchen"], self.t)       # he says kitchen, but is still in there
+        self.stand("Restrooms", WALKING_S + 4)
+        self.assertEqual(self.e.test_result(), {"Kitchen": [5, 0, {"Not seen": 5}]})
+
+    def test_it_ends_by_itself(self):
+        self.e.start_test(BADGE, self.t)
+        self.e.test_says(self.z["Kitchen"], self.t)
+        self.stand("Kitchen", 20)
+        self.t += FORGOTTEN_S - 25
+        self.stand("Kitchen", 3)
+        self.assertIsNotNone(self.e.test)
+        self.stand("Kitchen", 5)
+        self.assertIsNone(self.e.test)
+        self.assertEqual(self.db.one("SELECT who FROM tests")["who"], "The program")    # what was counted is not lost
+        self.t = T0 + 8 * 3600 - 5                        # the shift is over in five seconds
+        self.e.start_test(BADGE, self.t)
+        self.stand("Kitchen", 10)
+        self.assertIsNone(self.e.test)
+
 
 class Switches(Base):
     def setUp(self):
@@ -668,6 +694,18 @@ class Parser(unittest.TestCase):
         raw = "0201060303AAFE1116AAFE20000B5419800000012C00000E10"
         self.assertEqual(parser.parse({"mac": "c49a01223b4f", "rssi": -60, "rawData": raw})[0][2], 0x0B54)
         self.assertEqual(parser.parse({"mac": "c49a01223b4f", "rssi": -60, "battVoltage": 2950})[0][2], 2950)
+
+    def test_what_a_technician_may_read(self):
+        ours, guest = "c4:9a:01:22:3b:4f", "aa:bb:cc:dd:ee:ff"
+        show = lambda raw: parser.masked(raw.encode() if isinstance(raw, str) else raw, {parser.norm_mac(ours)})
+        for text in (guest, guest.replace(":", ""), guest.replace(":", "-").upper(), "aabb.ccdd.eeff", "aa bb cc dd ee ff", "0201061aff4c000215" + "ab" * 16):
+            for raw in (json.dumps({"mac": text}), f"mac {text} x", json.dumps({"mac": text}).replace("a", "\\u0061").replace("A", "\\u0041")):
+                shown = show(raw)
+                self.assertNotIn("ccdd", re.sub(r"[^0-9a-f]", "", shown.lower()), raw)
+        self.assertIn(ours, show(json.dumps({"mac": ours, "rssi": -61, "time": "2026-01-05 10:00:00"})))
+        self.assertIn("2026-01-05 10:00:00", show(json.dumps({"mac": ours, "time": "2026-01-05 10:00:00"})))
+        self.assertNotIn("aa:bb:cc", show("x" * 3990 + guest))            # cut off in the middle of an address
+        self.assertEqual(show(b"\xff\x00\x01"), "\ufffd\x01")
 
     def test_rubbish(self):
         for m in (None, 5, "x", {"mac": "zz", "rssi": -5}, {"mac": "c49a01223b4f", "rssi": 5}, {"mac": ["a"], "rssi": {}}):

@@ -9,15 +9,16 @@ import threading
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 
+from . import learn
 from .locate import SILENT, SignalMap, area, metres
 
 LOST_S = 20.0         # no reading for this long: the badge is "not seen"
 RECENT_S = 2.0        # a gateway's latest message describes the present for this long
 SURE = 0.70           # how sure we must be before saying somebody moved
 # Before an alert: how sure to be, how sure to stay, and for how many seconds. Tried out on simulated shifts (README.md):
-# at an open edge signals alone cannot tell the sides apart quickly, so what works for walls would alert never or all the time.
-WALLED = {"quick": (0.90, 0.70, 2), "normal": (0.99, 0.90, 2), "careful": (0.999, 0.97, 2)}
-OPEN = {"quick": (0.95, 0.80, 15), "normal": (0.99, 0.90, 4), "careful": (0.99, 0.90, 8)}
+# at an open edge signals alone cannot tell the sides apart quickly, so there "fairly sure for a while" works better than "very sure once".
+WALLED = {"quick": (0.90, 0.80, 0), "normal": (0.95, 0.90, 2), "careful": (0.98, 0.95, 3)}
+OPEN = {"quick": (0.80, 0.70, 6), "normal": (0.90, 0.80, 10), "careful": (0.95, 0.80, 12)}
 USUAL = {"allow": 1, "limit": 0.5, "deny": 0.25}    # staff mostly are where they may be, so other areas need clearer signals
 UPSTAIRS_S = 3.0      # the loudest gateway is on another plan for this long: the badge has moved there
 REOPEN_S = 30.0       # leaving and coming straight back continues the same violation
@@ -26,6 +27,7 @@ OFF_S = 30.0          # no heartbeat for this long: tracking was off (power cut,
 SPOT_S = 10           # teaching: how long somebody stands on a spot
 SPOT_M2 = 5.0         # teaching: one spot for about this much floor
 WALKING_S = 6         # walk test: seconds after changing area that do not count
+FORGOTTEN_S = 900.0   # walk test: nobody has tapped for this long, so it is over
 
 
 def on_shift(staff, now):
@@ -52,6 +54,7 @@ class Badge:
     def __init__(self):
         self.by = {}                        # gateway id: (when, [rssi]) from its latest message with this badge
         self.newest = -math.inf
+        self.walked = 1                     # seconds since the evidence before this
         self.rounds = deque(maxlen=3)       # when the two rounds before the current one began, and the current one
         self.told = set()                   # gateways that reported it in the current round
 
@@ -93,6 +96,12 @@ class Person:
 
 
 class Engine:
+    """The resort: badges send, gateways on the walls listen. AnchorEngine (anchors.py) is the other way round."""
+    anchors = False
+    lost_s, recent_s, spot_s, walking_s = LOST_S, RECENT_S, SPOT_S, WALKING_S
+    enough = 3, 5                           # signals needed from one gateway: for a taught spot, for a measured distance
+    round_size, round_every_s, one_look = 1500, 600, 40     # learn.py: looks at badges for one round, seconds between rounds; see SignalMap
+
     def __init__(self, db, notify=None):
         self.db, self.notify = db, notify or (lambda kind, data: None)
         self.lock = threading.RLock()
@@ -110,6 +119,7 @@ class Engine:
         self.recorded = None                # how the last one went
         self.test = None                    # walk test, see start_test()
         self.started = None
+        self.trainer = learn.Trainer(self)
         self.quiet_switches = {}            # switches whose gateways have all gone silent, see _health()
         self.alive, self.alive_saved = db.get("last_alive"), 0
         # A restart ends whatever was open, at the last time it was actually observed.
@@ -139,7 +149,9 @@ class Engine:
                 c["points"] = json.loads(c["points"])
             self.spots = self.db.all("SELECT * FROM spots ORDER BY id")
             for s in self.spots:                # signals of a gateway that has been moved since say nothing any more
-                s["vec"] = {g: v for g, v in json.loads(s["vec"]).items() if g in self.gateways and self.gateways[g]["moved"] <= s["ts"]}
+                kept = {g: v for g, v in json.loads(s["vec"]).items() if g in self.gateways and self.gateways[g]["moved"] <= s["ts"]}
+                s["vec"], s["knew"] = {g: v for g, v in kept.items() if v is not None}, set(kept)
+            self.learned = learn.load(self.db, self.gateways) if self.conf["learn"] else {}
             self._forget_old_maps()
             for sid in list(self.people):
                 p = self.people[sid]
@@ -161,25 +173,44 @@ class Engine:
         for pid in self.map_of.keys() - self.plans.keys():
             self.maps.pop(pid, None)
             del self.map_of[pid]
-        for pid, plan in self.plans.items():
-            zones, gateways, spots = self.on_plan(pid)
-            made_from = json.dumps([plan["w"] * plan["m_per_px"], plan["h"] * plan["m_per_px"], self.conf["badge_height"],
-                                    [(z["id"], z["points"], bool(z["open"])) for z in zones],
-                                    [(g["id"], g["x"], g["y"], g["height"], g["at_1m"], g["loss"]) for g in gateways],
-                                    [(s["x"], s["y"], s["vec"]) for s in spots]])
+        for pid in self.plans:
+            made_from = self._made_from(pid)
             if self.map_of.get(pid) != made_from:
                 self.map_of[pid] = made_from
                 self.maps.pop(pid, None)
+                self.trainer.forget(pid)
                 for p in (*self.people.values(), *([self.test["person"]] if self.test else [])):
                     if p.plan == pid:
                         p.plan = p.belief = p.at = None
+
+    def _made_from(self, pid):
+        """Everything the signal map of this plan depends on."""
+        plan, (zones, gateways, spots), learned = self.plans[pid], self.on_plan(pid), self.learned.get(pid, {})
+        return json.dumps([plan["w"] * plan["m_per_px"], plan["h"] * plan["m_per_px"], self.conf["badge_height"], self.radio(),
+                           [(z["id"], z["points"], bool(z["open"])) for z in zones],
+                           [(g["id"], g["x"], g["y"], g["height"], g["at_1m"], g["loss"]) for g in gateways],
+                           [(s["x"], s["y"], s["vec"]) for s in spots], learned.get("signals")])
+
+    def make_map(self, pid, signals):
+        return SignalMap(self.plans[pid], *self.on_plan(pid), self.conf["badge_height"], **self.radio(), learned=signals, one_look=self.one_look)
+
+    def keep_learned(self, pid, result, plan):
+        """The end of a round of learn.py. plan: the new map, or None if the old one stays. Nobody is lost: the squares are the same."""
+        self.learned[pid] = result
+        self.db.run("INSERT OR REPLACE INTO learned(plan_id,data) VALUES(?,?)", pid, json.dumps(result))
+        if plan:
+            self.maps[pid], self.map_of[pid] = plan, self._made_from(pid)
 
     def map(self, pid):
         """The signal map of a plan. Working it out takes up to a second on a slow PC, so it happens only when it is needed."""
         with self.lock:
             if pid not in self.maps:
-                self.maps[pid] = SignalMap(self.plans[pid], *self.on_plan(pid), self.conf["badge_height"])
+                self.maps[pid] = self.make_map(pid, self.learned.get(pid, {}).get("signals"))
             return self.maps[pid]
+
+    def radio(self):
+        """What else the signal map should know."""
+        return {}
 
     def forecast(self, pid):
         """How well every area of this plan should be recognised, see SignalMap.forecast."""
@@ -211,7 +242,7 @@ class Engine:
                     if batt:
                         self.people[sid].battery = batt
                 if gateway:
-                    if mac not in self.heard_of or now - self.heard_of[mac].newest > LOST_S:
+                    if mac not in self.heard_of or now - self.heard_of[mac].newest > self.lost_s:
                         self.heard_of[mac] = Badge()
                     self.heard_of[mac].add(gateway, rssi, now)
                     if self.recording and self.recording["badge"] == mac and now >= self.recording["from"]:
@@ -241,6 +272,7 @@ class Engine:
 
     def _follow(self, p, badge, now, role_id=None):
         """Move a person's belief on by one second. False if there is nothing to go by."""
+        s = self.staff.get(self.badges.get(badge))
         b = self.heard_of.get(badge)
         vec, count = self.vector(badge, now) if b and b.newest > self.ticked else ({}, {})
         heard = {g: v for g, v in vec.items() if v > SILENT}
@@ -253,11 +285,18 @@ class Engine:
         plan = self.map(p.plan)
         if not plan.members:
             return False                        # nobody has drawn an area here yet
-        steps = plan.steps({z: USUAL[self.rules[role_id, z]["mode"]] for z in plan.members if (role_id, z) in self.rules})
-        belief = plan.follow(p.belief or plan.begin(steps, self.strength.get(badge)), steps, vec, count)
+        usual = {z: USUAL[self.rules[role_id, z]["mode"]] for z in plan.members if (role_id, z) in self.rules}
+        steps = plan.steps(usual)
+        belief = plan.follow(p.belief or plan.begin(steps, self.strength.get(badge)), steps, vec, count, b.walked,
+                             0 if s and s["kind"] == "item" else plan.body)
         if belief is None:
             return False
         p.belief, p.chance, self.strength[badge] = belief, plan.places(belief), [sum(b) for b in belief]
+        if s and s["kind"] == "person" and role_id is not None and self.conf["learn"]:
+            if sum(c for z, c in p.chance.items() if self.zones[z]["private"]) > .2:
+                self.trainer.pause(s["id"], p.plan)
+            else:
+                self.trainer.note(s["id"], p.plan, usual, vec, count, b.walked, now)
         return True
 
     # ---------- once a second ----------
@@ -312,7 +351,7 @@ class Engine:
             return
         p.duty_since = p.duty_since or now
         if not self._follow(p, s["badge"], now, s["role_id"]):
-            if p.last is not None and now - p.last > LOST_S:
+            if p.last is not None and now - p.last > self.lost_s:
                 self._leave(p, p.last)
                 p.zone = p.since = p.lead = p.belief = p.at = None
                 p.chance = {}
@@ -343,7 +382,7 @@ class Engine:
         rule, until = self.rules.get((s["role_id"], z["id"])), self.passes.get((sid, z["id"]), 0)
         mode = rule["mode"] if rule and now >= until else "allow"
         begun = max(p.since, until)         # time a manager allowed does not count
-        start, keep, wait = (OPEN if z["open"] else WALLED)[z["alert"]]
+        start, keep, wait = self.caution(z)
         sure = p.chance.get(z["id"], 0)
         if sure < keep:
             p.certain_since = None
@@ -361,6 +400,10 @@ class Engine:
         else:
             reason = "Stayed too long" if mode == "limit" else "Allowed time is over" if until > p.since else "Not allowed here"
             self._open_violation(p, sid, s, z, reason, begun, until, now)
+
+    def caution(self, z):
+        """(how sure to be before an alert, how sure to stay, for how many seconds) in this area."""
+        return (OPEN if z["open"] else WALLED)[z["alert"]]
 
     def _open_violation(self, p, sid, s, z, reason, begun, until, now):
         # One that was answered with "allow for 30 minutes" stays closed: what happens afterwards is a new violation.
@@ -394,9 +437,7 @@ class Engine:
                     self.db.run("UPDATE visits SET ended=MAX(ended,?) WHERE id=?", p.last, p.visit)
 
     # ---------- device health ----------
-    def _health(self, now):
-        bad = {}                                # (kind, which): name, since when
-        unsure = set()                          # not heard since tracking started, which does not fix an open problem
+    def _gateway_problems(self, now, bad, unsure):
         for gid, g in self.gateways.items():
             if not g["mac"]:
                 continue                        # planned, not bought yet
@@ -405,6 +446,8 @@ class Engine:
             since = self.gw_seen.get(gid, self.started)
             if now - since > self.conf["gateway_offline_s"]:
                 bad["gateway offline", gid] = g["name"], since
+
+    def _badge_problems(self, now, bad, unsure):
         for sid, s in self.staff.items():
             p = self.people[sid]
             if p.duty_since is None:
@@ -418,6 +461,12 @@ class Engine:
                 bad["badge not seen", str(sid)] = s["name"], since
             if p.battery and p.battery < LOW_BATTERY_MV:
                 bad["low battery", str(sid)] = s["name"], now
+
+    def _health(self, now):
+        bad = {}                                # (kind, which): name, since when
+        unsure = set()                          # not heard since tracking started, which does not fix an open problem
+        self._gateway_problems(now, bad, unsure)
+        self._badge_problems(now, bad, unsure)
         open_ = {(h["kind"], h["ref"]): h["id"] for h in
                  self.db.all("SELECT id,kind,ref FROM health WHERE ended IS NULL")}
         quiet = self._silent_together(now)
@@ -453,12 +502,24 @@ class Engine:
         plan, z = self.plans[self.zones[zone_id]["plan_id"]], self.zones[zone_id]
         return max(2, min(16, round(area(z["points"]) * plan["w"] * plan["h"] * plan["m_per_px"] ** 2 / SPOT_M2)))
 
-    def record(self, badge, now, job, seconds=SPOT_S):
+    def not_ready(self, gateways, badge, now):
+        """Why a recording would make no sense now, or None. It does while the gateways send."""
+        if self.recording:
+            return "Another recording is running. Wait a few seconds."
+        gateways = [g for g in gateways if g["mac"]]
+        if not gateways:
+            return "Place at least one gateway on this plan and enter its address first."
+        off = [g["name"] for g in gateways if now - self.gw_seen.get(g["id"], 0) > 10]
+        return off and (f"No data from {', '.join(off)}. Every gateway must send data while you record. "
+                        "Check its power, network cable and filter.") or None
+
+    def record(self, badge, now, job, seconds=None):
         """Collect everything the gateways hear from one badge for some seconds.
 
         job: {"kind": "spot", "plan_id", "x", "y"} or {"kind": "distance", "gateway_id", "metres", "turned"}
         """
         with self.lock:
+            seconds = seconds or self.spot_s
             self.recorded = None
             self.recording = job | {"badge": badge, "from": now, "until": now + seconds, "seconds": seconds, "got": defaultdict(list)}
 
@@ -466,40 +527,58 @@ class Engine:
         r = self.recording
         if not r or now < r["until"]:
             return
-        self.recording, got = None, {g: v for g, v in r["got"].items() if len(v) >= 3}
+        self.recording, got = None, {g: v for g, v in r["got"].items() if len(v) >= self.enough[0]}
         if r["kind"] == "distance":
             heard = sorted(got.get(r["gateway_id"], []))
-            if len(heard) >= 5:
+            if len(heard) >= self.enough[1]:
                 edge = len(heard) // 10             # leave out the oddest tenth at either end
                 value = statistics.fmean(heard[edge:len(heard) - edge])
                 self.db.run("INSERT INTO distances(gateway_id,metres,rssi,turned,ts) VALUES(?,?,?,?,?)",
                             r["gateway_id"], r["metres"], value, r["turned"], now)
-            self.recorded = {"ok": len(heard) >= 5, "kind": "distance", "signals": len(heard)}
+            self.recorded = {"ok": len(heard) >= self.enough[1], "kind": "distance", "signals": len(heard)}
             return
         here = [g for g, x in self.gateways.items() if x["plan_id"] == r["plan_id"]]
         if any(g in got for g in here):
-            # A gateway that sent all the time and heard nothing tells something too. One that did not send tells nothing.
-            vec = {g: statistics.fmean(got[g]) if g in got else SILENT for g in here
-                   if g in got or self.gw_up.get(g, now) <= r["from"] and now - self.gw_seen.get(g, 0) <= RECENT_S}
+            vec = {g: statistics.fmean(got[g]) for g in here if g in got} | self._unheard(r, [g for g in here if g not in got], now)
             self.db.run("INSERT INTO spots(plan_id,x,y,ts,vec) VALUES(?,?,?,?,?)", r["plan_id"], r["x"], r["y"], now, json.dumps(vec))
         self.recorded = {"ok": any(g in got for g in here), "kind": "spot", "signals": sum(map(len, got.values())),
                          "gateways": sum(g in got for g in here)}
         self.reload()
 
+    def _unheard(self, recording, others, now):
+        """What to note for the gateways that did not hear the badge on a taught spot. One that sent all the time and heard
+        nothing tells something too. One that did not send tells nothing, so it is left out."""
+        return {g: SILENT for g in others if self.gw_up.get(g, now) <= recording["from"] and now - self.gw_seen.get(g, 0) <= RECENT_S}
+
     # ---------- walk test ----------
     def start_test(self, badge, now):
         """Somebody walks around and says where they are. Comparing that with what we see gives the real accuracy."""
         with self.lock:
-            self.test = {"badge": badge, "from": now, "zone": None, "since": now, "person": Person(), "rows": {}}
+            self.test = {"badge": badge, "from": now, "zone": None, "since": now, "tapped": now, "person": Person(), "rows": {}}
 
     def test_says(self, zone_id, now):
         with self.lock:
-            if self.test and self.test["zone"] != zone_id:
-                self.test["zone"], self.test["since"] = zone_id, now
+            if self.test:
+                self.test["tapped"] = now
+                if self.test["zone"] != zone_id:
+                    self.test["zone"], self.test["since"] = zone_id, now
+
+    def end_test(self, now, who, keep=True):
+        """Stop the walk test and return its result, on record or thrown away."""
+        with self.lock:
+            rows, self.test = self.test_result(), None
+            if keep and rows:
+                self.db.run("INSERT INTO tests(ts,who,result) VALUES(?,?,?)", now, who, json.dumps(rows))
+                self.db.log(who, "Finished a walk test")
+            return rows
 
     def _test_tick(self, now):
         t = self.test
         if not t:
+            return
+        s = self.staff.get(self.badges.get(t["badge"]))
+        if not s or now - t["tapped"] > FORGOTTEN_S or s["kind"] == "person" and not on_shift(s, now):
+            self.end_test(now, "The program")       # a test nobody ends may not go on following its badge
             return
         p = t["person"]
         if self._follow(p, t["badge"], now):
@@ -507,9 +586,9 @@ class Engine:
             lead = max(p.chance, key=p.chance.get)
             if p.chance[lead] >= SURE:
                 p.zone = lead
-        elif p.last is not None and now - p.last > LOST_S:
+        elif p.last is not None and now - p.last > self.lost_s:
             p.zone = p.belief = None
-        if t["zone"] in self.zones and now - t["since"] >= WALKING_S:
+        if t["zone"] in self.zones and not self.zones[t["zone"]]["private"] and now - t["since"] >= self.walking_s:
             row = t["rows"].setdefault(t["zone"], [0, 0, defaultdict(int)])
             row[0] += 1
             if p.zone == t["zone"]:
@@ -517,14 +596,23 @@ class Engine:
             else:
                 row[2][p.zone] += 1
 
+    def _test_shown(self):
+        z = self.zones.get(self.test["person"].zone)
+        return z["id"] if z and not z["private"] else None
+
     def test_result(self):
-        """{area name: [seconds, right, {shown instead: seconds}]}"""
+        """{area name: [seconds, right, {shown instead: seconds}]}. Private areas stay unnamed."""
         with self.lock:
-            name = {z: v["name"] for z, v in self.zones.items()}
+            name = {z: v["name"] for z, v in self.zones.items() if not v["private"]}
             return {name[z]: [n, ok, {name.get(o, "Not seen"): k for o, k in wrong.items()}]
                     for z, (n, ok, wrong) in (self.test["rows"] if self.test else {}).items() if z in name}
 
     # ---------- the signals behind it ----------
+    def nearby(self, now):
+        """Badges heard since somebody pressed "Find badge nearby", the loudest first."""
+        with self.lock:
+            return [{"badge": m, "rssi": r, "ago": round(now - at)} for m, (r, at) in sorted(self.pairing.items(), key=lambda x: -x[1][0])[:6]]
+
     def signals(self, sid, now):
         """What each gateway hears from one person or item now, loudest first. Nothing while they are in a private area."""
         with self.lock:
@@ -533,7 +621,7 @@ class Engine:
             if not b or p.zone is None or p.belief is None or self.zones[p.zone]["private"]:
                 return []
             out = [{"id": g, "rssi": round(statistics.fmean(q)), "ago": round(max(0, now - at), 1), "formula": self.map(p.plan).formula(self.gateways[g])}
-                   for g, (at, q) in b.by.items() if g in self.gateways and now - at <= 2 * RECENT_S and self.gateways[g]["plan_id"] == p.plan]
+                   for g, (at, q) in b.by.items() if g in self.gateways and now - at <= 2 * self.recent_s and self.gateways[g]["plan_id"] == p.plan]
             return sorted(out, key=lambda r: -r["rssi"])
 
     # ---------- what the dashboard shows ----------
@@ -578,10 +666,10 @@ class Engine:
                                  if now - t < 120 and g not in self.gateway_of],
                 "recording": self.recording and {k: v for k, v in self.recording.items() if k not in ("badge", "got", "from", "until")}
                 | {"left": max(0, round(self.recording["until"] - now)), "signals": sum(map(len, self.recording["got"].values()))},
-                "recorded": self.recorded,
+                "recorded": self.recorded, "training": self.trainer.state(),
                 "quiet_switches": sorted(self.quiet_switches),
-                "test": self.test and {"zone": self.test["zone"], "shown": self.test["person"].zone, "rows": self.test_result(),
-                                       "walking": max(0, round(self.test["since"] + WALKING_S - now)), "seconds": round(now - self.test["from"])},
+                "test": self.test and {"zone": self.test["zone"], "shown": self._test_shown(), "rows": self.test_result(),
+                                       "walking": max(0, round(self.test["since"] + self.walking_s - now)), "seconds": round(now - self.test["from"])},
                 "alerts": self._alerts(),
                 "passes": self.db.all("SELECT p.id,p.until,s.name,z.name AS zone_name FROM passes p JOIN staff s ON s.id=p.staff_id "
                                       "JOIN zones z ON z.id=p.zone_id WHERE p.until>? ORDER BY p.until", now),

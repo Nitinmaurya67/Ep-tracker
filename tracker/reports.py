@@ -52,7 +52,7 @@ def day(db, date):
             f"SELECT * FROM visits v WHERE started>? AND started<? AND ended>? AND {SHOWN} ORDER BY started", a - 86400, b, a)],
         "violations": db.all("SELECT staff_id,zone_id,reason,outcome,started,COALESCE(ended,last_seen) AS ended FROM violations "
                              "WHERE started<? AND COALESCE(ended,last_seen)>=?", b, a),
-        "health": db.all("SELECT kind,ref,label,started,ended FROM health WHERE kind IN ('tracking off','gateway offline','badge not seen') "
+        "health": db.all("SELECT kind,ref,label,started,ended FROM health WHERE kind IN ('tracking off','gateway offline','anchor not heard','badge not seen') "
                          "AND started<? AND (ended IS NULL OR ended>?) ORDER BY started", b, a)}
 
 

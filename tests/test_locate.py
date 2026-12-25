@@ -1,8 +1,9 @@
 import math
 import random
+import time
 import unittest
 
-from tracker.locate import (AT_1M, BADGE_DB, CELL_M, LOSS, MOST_CELLS, SILENT, STRENGTHS, SignalMap, area, expected, fit, inside,
+from tracker.locate import (AT_1M, BADGE_DB, CELL_M, LOSS, MOST_CELLS, MOST_NEAR, SILENT, STRENGTHS, SignalMap, area, expected, fit, inside,
                             metres, zone_at)
 
 
@@ -145,6 +146,17 @@ class Map(unittest.TestCase):
         self.assertLess(worse[2]["right"], .8)
         self.assertEqual((worse[2]["mixed"], worse[1]["mixed"]), (1, 2))
         self.assertEqual(self.make().forecast(40), good)                            # the same answer every time
+
+    def test_odd_outlines_do_not_keep_the_pc_busy(self):
+        big, line = {"w": 1000, "h": 1000, "m_per_px": .4}, {"id": 1, "open": True, "points": [[0, 0], [1, .999], [1, 1]]}
+        m = self.make(plan=big, zones=[line])                                       # 80 square metres, near 80,000 squares
+        self.assertGreater(m.n, 0)
+        self.assertLessEqual(m.nx * m.ny, MOST_NEAR + 9)
+        many = [box(i, i % 20 / 20, i // 20 / 20, (i % 20 + .9) / 20, (i // 20 + .9) / 20) for i in range(400)]
+        crowd = [gateway(f"g{i}", (i % 8) / 8, (i // 8) / 8) for i in range(60)]
+        start = time.perf_counter()
+        self.assertEqual(len(self.make(plan=big, zones=many[:60], gateways=crowd).forecast()), 60)
+        self.assertLess(time.perf_counter() - start, 30)
 
     def test_usual_differences_between_badges(self):
         self.assertTrue(min(STRENGTHS) < -BADGE_DB and max(STRENGTHS) > BADGE_DB)

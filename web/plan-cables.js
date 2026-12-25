@@ -1,10 +1,12 @@
 // PoE and power cables: drawing them, changing their way, and adding up what has to be bought.
 import { S, h, api, guard, field, pick, far, by, phone } from "./util.js";
 import { P, changed, idNow, cameBack } from "./bench.js";
-import { KINDS, GEAR, device, deviceAt, route, long, flow, cableName } from "./cables.js";
+import { KINDS, GEAR, device, deviceAt as anyAt, route, long, flow, cableName } from "./cables.js";
 import { Layers } from "./layers.js";
 import { Pen, Shape } from "./shape.js";
 const MOST_POE = 100, PORT_W = 15.4;      // metres and watts: what the PoE standard 802.3af allows. Sources in README.md
+const deviceAt = (map, p) => { const o = anyAt(map, p); return o && !(S.me.anchors && o.ref.startsWith("gateway:")) ? o : undefined; };      // anchors run on a battery
+const plugged = plan => S.me.anchors ? [] : S.cfg.gateways.filter(g => g.plan_id === plan);
 let pen, kind, sel, shape, layers, fresh;
 
 export function open() { close(); layers = new Layers("cables", ["poe", "power", "areas"], () => { stop(); }); }
@@ -104,10 +106,10 @@ function list() {
       h("ul", { className: "plain list" }, cables.map(c => { const m = long(route(c), plan), silent = flow(c).state === "off"; return h("li", {}, h("button", { onclick: () => choose(c.id) }, h("span", {}, cableName(c)),
         h("span", { className: silent || k === "poe" && m > MOST_POE ? "bad" : "soft" }, silent ? "Silent, " : "", far(m)))); })));
   };
-  const loose = S.cfg.gateways.filter(g => g.plan_id === S.plan && !mine.some(c => c.kind === "poe" && [c.from_ref, c.to_ref].includes(`gateway:${g.id}`)));
+  const loose = plugged(S.plan).filter(g => !mine.some(c => c.kind === "poe" && [c.from_ref, c.to_ref].includes(`gateway:${g.id}`)));
   const switches = S.cfg.equipment.filter(e => e.plan_id === S.plan && e.kind === "switch");
   const tooLong = mine.filter(c => c.kind === "poe" && long(route(c), plan) > MOST_POE);
-  return [!mine.length && h("section", {}, h("h2", {}, "Cables"), h("p", {}, "Draw where the network and power cables run. A PoE cable brings a gateway its data and its power, from a PoE switch.")),
+  return [!mine.length && h("section", {}, h("h2", {}, "Cables"), h("p", {}, "Draw where the network and power cables run. A PoE cable brings a gateway its data and its power, from a PoE switch."), S.me.anchors && h("p", {}, "Anchors need none: each has its own battery.")),
     group("poe"), group("power"),
     tooLong.length > 0 && h("section", {}, h("p", { className: "bad" }, `Longer than ${MOST_POE} m: ${tooLong.map(cableName).join(", ")}. PoE does not work over that distance. Put a switch in between.`)),
     mine.length > 0 && h("section", {}, h("p", { className: "soft" }, "Lengths are along the plan. When you buy cable, add about 3 m for every end that goes up to a ceiling or down to a socket.",
@@ -124,7 +126,7 @@ const connect = (e, gateways) => send(gateways.map(g => ({ plan_id: S.plan, kind
   points: Math.abs(g.x - e.x) < .01 || Math.abs(g.y - e.y) < .01 ? [[e.x, e.y], [g.x, g.y]] : [[e.x, e.y], [e.x, g.y], [g.x, g.y]] })), "Connected. Drag the grey dots to follow the walls.");
 
 function editor(c) {
-  const { state } = flow(c), points = route(c), plugs = [["", "Loose end"], ...S.cfg.gateways.filter(g => g.plan_id === c.plan_id).map(g => [`gateway:${g.id}`, g.name]),
+  const { state } = flow(c), points = route(c), plugs = [["", "Loose end"], ...plugged(c.plan_id).map(g => [`gateway:${g.id}`, g.name]),
     ...S.cfg.equipment.filter(e => e.plan_id === c.plan_id).map(e => [`equipment:${e.id}`, `${e.name}${e.name === GEAR[e.kind] ? "" : ` (${GEAR[e.kind]})`}`])];
   const change = (what, text) => save(c, { ...c, ...what }, text), end = key => pick(plugs, c[key] || "", { onchange: e => change({ [key]: e.target.value || null }, "Cable changed") });
   return h("section", {}, h("h2", {}, cableName(c)),

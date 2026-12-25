@@ -89,8 +89,10 @@ function editor() {
     [[false, "Walls", "Even with a door or a hatch."], [true, "Open to other areas", "Signals cannot see an open edge, so alerts here take about half a minute and short visits are often missed."]].map(([v, t, why]) =>
       h("label", { className: "tick" }, h("input", { type: "radio", name: "walls", checked: d.open === v, onchange: () => d.open = v }), h("span", {}, t, h("small", {}, why)))));
   const alerts = h("fieldset", { hidden: d.private }, h("legend", {}, "Alerts"),
-    [["quick", "Quick", "Within walls about 4 seconds after entry. Expect more false alarms."], ["normal", "Normal", "Within walls about 6 seconds."],
-      ["careful", "Careful", "Only when there is hardly any doubt. Fewest false alarms, but some short visits are missed."]].map(([v, t, why]) =>
+    (S.me.anchors ? [["quick", "Quick", "After 2 reports from there in a row. Expect more false alarms."], ["normal", "Normal", "After 3 reports in a row."],
+      ["careful", "Careful", "After 5 reports in a row. Fewest false alarms, but short visits are missed."]] :
+      [["quick", "Quick", "Within walls about 4 seconds after entry. Expect more false alarms."], ["normal", "Normal", "Within walls about 8 seconds."],
+      ["careful", "Careful", "Only when there is hardly any doubt. Fewest false alarms, but some short visits are missed."]]).map(([v, t, why]) =>
       h("label", { className: "tick" }, h("input", { type: "radio", name: "alerts", checked: d.alert === v, onchange: () => d.alert = v }), h("span", {}, t, h("small", {}, why)))));
   return h("form", { onsubmit: guard(async e => {
     e.preventDefault();

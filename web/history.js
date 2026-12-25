@@ -110,7 +110,7 @@ function moment() {
     const silent = names("gateway offline"), lost = names("badge not seen");
     put(list, h("h2", {}, `${new Date(at * 1000).toLocaleDateString([], { day: "numeric", month: "short" })}, ${clock(at, true)}`),
       off && h("p", { className: "bad" }, `Tracking was off from ${clock(off.started)} to ${clock(off.ended)}, so nothing was recorded.`),
-      silent && h("p", { className: "warn" }, `Gateway offline at this time: ${silent}. People near it may be missing or shown in the next area.`),
+      silent && h("p", { className: "warn" }, `Gateway offline at this time: ${silent}. ${S.me.anchors ? "Without it no report comes through, so everybody may be missing." : "People near it may be missing or shown in the next area."}`),
       lost && h("p", { className: "warn" }, `Badge not heard at this time: ${lost}.`),
       !now.length && !off && h("p", { className: "soft" }, "Nobody was recorded at this time."),
       Object.entries(groups).map(([id, who]) => h("section", { className: "in" }, h("h3", {}, zone(id) ? h("a", { href: link({ area: id, day }) }, areaName(zone(id))) : who[0].name, " ", h("b", {}, who.length)),

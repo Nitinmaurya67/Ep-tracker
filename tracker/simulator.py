@@ -67,13 +67,13 @@ class Field:
 class World:
     """One building. `open()` ends the quiet time in which the areas were taught: things have moved and guests are in."""
 
-    def __init__(self, rng):
+    def __init__(self, rng, gateways=GATEWAYS):
         self.rng = random.Random(rng.random())
-        self.things = {g: Field(self.rng, THINGS_DB) for g in GATEWAYS}
+        self.things = {g: Field(self.rng, THINGS_DB) for g in gateways}
         self.later, self.guests, self.asked = None, {}, {}
 
     def open(self):
-        self.later = {g: Field(self.rng, LATER_DB) for g in GATEWAYS}
+        self.later = {g: Field(self.rng, LATER_DB) for g in self.things}
         return self
 
     def loss(self, gateway, x, y, t):
@@ -101,6 +101,10 @@ class Walker:
         x1, y1, x2, y2 = SPOTS[area]
         return self.rng.uniform(x1, x2), self.rng.uniform(y1, y2)
 
+    def _way(self, area, spot):
+        """From here to a spot in an area, through the doors."""
+        return [spot] if area == self.area else list(reversed(PATHS[self.area])) + PATHS[area] + [spot]
+
     @property
     def moving(self):
         return bool(self.route) or self.busy
@@ -127,12 +131,7 @@ class Walker:
             self.busy = not self.busy
         if self.wait <= 0:
             nxt = self.rng.choices(list(self.zones), list(self.zones.values()))[0]
-            spot = self._spot(nxt)
-            if nxt != self.area:
-                self.route = list(reversed(PATHS[self.area])) + PATHS[nxt] + [spot]
-                self.area = nxt
-            else:
-                self.route = [spot]
+            self.route, self.area = self._way(nxt, self._spot(nxt)), nxt
             self.wait = self.rng.uniform(*self.stay)
 
     def _echo(self, gateway, t):

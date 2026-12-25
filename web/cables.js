@@ -1,7 +1,9 @@
 // Cables: where they run, how long they are, and whether something is flowing through them.
 import { S } from "./util.js";
 export const KINDS = { poe: "PoE cable", power: "Power cable" };
-export const GEAR = { switch: "PoE switch", power: "Power point", pc: "Tracker PC" };
+export const GEAR = { gateway: "LoRaWAN gateway", switch: "PoE switch", power: "Power point", pc: "Tracker PC" };
+// What can be put on a plan: the lab has its one gateway among these, the resort has gateways of its own kind on the walls.
+export const gearKinds = () => Object.entries(GEAR).filter(([k]) => k !== "gateway" || S.me.anchors);
 
 // "gateway:ab12" or "equipment:3" -> what it stands for
 export function device(ref) {
@@ -27,19 +29,21 @@ export const long = (points, plan) => points.slice(1).reduce((sum, p, i) => sum 
 
 const isOn = g => S.live?.gateways.find(x => x.id === g.id)?.online;
 const gatewayState = g => !S.live || !g.mac ? "idle" : isOn(g) ? "on" : "off";
+const hubState = () => !S.live?.hub?.last ? "idle" : S.live.hub.online ? "on" : "off";
 export function gearState(e) {          // told by the gateways behind it: nothing else reports to us
+  if (e.kind === "gateway") return hubState();
   const seen = new Set(), look = ref => {
     if (seen.has(ref)) return [];
     seen.add(ref);
     return S.cfg.cables.filter(c => c.from_ref === ref || c.to_ref === ref).flatMap(c => {
       const other = c.from_ref === ref ? c.to_ref : c.from_ref;
-      return !other ? [] : other.startsWith("gateway:") ? [gatewayState(device(other))] : look(other);
+      return !other ? [] : other.startsWith("gateway:") ? [gatewayState(device(other))] : device(other)?.kind === "gateway" ? [hubState()] : look(other);
     });
   };
   const all = look(`equipment:${e.id}`);
   return all.includes("on") ? "on" : all.includes("off") ? "off" : "idle";
 }
-const rank = ref => { const d = device(ref); return !d ? 0 : ref.startsWith("gateway:") ? -1 : { power: 3, switch: 2, pc: -1 }[d.kind]; };
+const rank = ref => { const d = device(ref); return !d ? 0 : ref.startsWith("gateway:") ? -1 : { power: 3, switch: 2, pc: -1, gateway: -1 }[d.kind]; };
 // { state: "on" while the device at its far end works, "off" if that is silent, "idle" if we cannot know; back: drawn from the far end }
 export function flow(c) {
   const back = rank(c.to_ref) > rank(c.from_ref), far = back ? c.from_ref : c.to_ref, d = device(far);

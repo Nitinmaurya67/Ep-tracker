@@ -1,4 +1,8 @@
-"""Web server: gateway intake, sign-in, files and live updates. What the dashboard can ask for is in api.py."""
+"""Web server: gateway intake, sign-in, files and live updates. What the dashboard can ask for is in api.py.
+
+One server can show several environments that share nothing but the program: the resort at / and the lab at /lab/.
+Each is an App with its own database, engine, accounts and intake key.
+"""
 import hashlib
 import hmac
 import json
@@ -16,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import parser, reports
+from . import mqtt, parser, reports
+from .anchors import AnchorEngine
 from .api import ROUTES, Problem, changed, must, text
 from .engine import Engine
 
@@ -40,22 +45,97 @@ def check_pw(pw, stored):
 
 
 class App:
-    def __init__(self, db, data_dir, demo=False, auto=False):
+    def __init__(self, db, data_dir, demo=False, auto=False, at="", title="Resort", anchors=False):
+        """`at`: where its pages are, "" or for example "/lab". `anchors`: fixed anchors send and the badges listen."""
         self.db, self.dir, self.demo, self.auto = db, Path(data_dir), demo, auto      # auto: started by Windows
+        self.at, self.title, self.cookie = at, title, "session" + at.replace("/", "_")
         (self.dir / "plans").mkdir(parents=True, exist_ok=True)
         if not db.get("intake_key"):
             db.put("intake_key", secrets.token_urlsafe(18))
         self.key = db.get("intake_key")
         self.outbox = queue.Queue(maxsize=200)
-        self.engine = Engine(db, self.on_event)
+        self.engine = (AnchorEngine if anchors else Engine)(db, self.on_event)
         self.live, self.cond, self.running = None, threading.Condition(), True
-        self.fails, self.phone_error, self.mqtt_status = {}, None, None
+        self.fails, self.phone_error = {}, None
+        self.link, self.link_error, self.senders, self.host = None, None, {}, "127.0.0.1"      # see mqtt_on(). host: the address to listen on
+        self.trying = threading.Lock()          # held while a forecast is worked out
         self.arrived, self.watching = {}, 0     # gateway address -> its messages so far; until when their text is kept
 
     # ---------- background work ----------
     def start(self):
-        for f in (self._ticker, self._phone):
+        for f in (self._ticker, self._phone, self._learner):
             threading.Thread(target=f, daemon=True).start()
+        self.mqtt_on()
+
+    def _learner(self):
+        while self.running:
+            time.sleep(5)
+            try:
+                self.engine.trainer.run()
+            except Exception:
+                oops()
+
+    def stop(self):
+        self.running = False
+        self.mqtt_off()
+
+    # ---------- MQTT (mqtt.py) ----------
+    def mqtt_conf(self):
+        return mqtt.USUAL | (self.db.get("mqtt") or {})
+
+    def mqtt_off(self):
+        link, self.link, self.link_error = self.link, None, None
+        if link:
+            link.leave(self)
+
+    def mqtt_on(self):
+        """Connect as Settings say. Again after every change there."""
+        self.mqtt_off()
+        conf, self.senders = self.mqtt_conf(), {s["who"]: s for s in self.db.all("SELECT * FROM senders")}
+        if conf["mode"] == "read":
+            self.link = mqtt.Reader(self, conf)
+        elif conf["mode"] == "receive":
+            try:
+                self.link = mqtt.Receiver.join(self, self.host, conf["port"])
+            except OSError:
+                self.link_error = f"Port {conf['port']} is used by another program, so no gateway can connect by MQTT. If that is an MQTT broker, choose \"Read from a broker\" in Settings."
+
+    def mqtt_state(self):
+        """{ok, text} for the dashboard, or None while MQTT is off."""
+        if self.link_error:
+            return {"ok": False, "text": self.link_error}
+        if isinstance(self.link, mqtt.Reader):
+            return {"ok": self.link.ok, "text": self.link.state}
+        return self.link and {"ok": True, "text": f"Ready for gateways on port {self.link.port}"}
+
+    def from_mqtt(self, topic, body, name=""):
+        try:
+            if self.engine.anchors:                 # ChirpStack: application/<number>/device/<DevEUI>/event/<what happened>
+                parts = topic.strip("/").split("/")
+                event = parts[-1] if parts[-1] in ("join", "ack", "txack", "status", "log", "location", "integration") else "up"
+                return self.intake(next((p for p in parts if re.fullmatch(r"[0-9a-fA-F]{16}", p)), name), body, event)
+            gateway = self.peek(topic, body, name)[1]
+            if gateway:
+                self.intake(gateway, body)
+            elif body.strip() not in (b"", b"[]", b"{}"):
+                self._note("unknown", body, 0, True, time.time())
+        except Problem as e:
+            print("MQTT message skipped:", e)
+        except Exception:
+            oops()
+
+    def peek(self, topic, body, name=""):
+        """(number of badges in this message, address of the gateway it came from or None): from the message itself, else from
+        the end of the topic, else from the name the gateway connects with."""
+        try:
+            message = json.loads(body)
+        except (ValueError, RecursionError):
+            message = None
+        if self.engine.anchors:
+            return len(parser.reports(message)), None
+        inside = re.search(r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])", re.sub(r"[:\-]", "", name.lower()))
+        return len(parser.parse(message)), parser.sender(message) or parser.norm_mac(topic.rstrip("/").rsplit("/", 1)[-1]) \
+            or (inside[0] if inside else re.sub(r"[^a-z0-9_-]", "", name.lower())[:32] or None)
 
     def _ticker(self):
         purge_at, due = 0, time.time()
@@ -67,7 +147,7 @@ class App:
                     self.db.purge(now)
                     purge_at = now + 3600
                 snap = self.engine.snapshot(now)
-                snap["phone_error"], snap["mqtt"], snap["auto"] = self.phone_error, self.mqtt_status, self.auto
+                snap["phone_error"], snap["mqtt"], snap["auto"] = self.phone_error, self.mqtt_state(), self.auto
                 with self.cond:
                     self.live = json.dumps(snap)
                     self.cond.notify_all()
@@ -92,7 +172,7 @@ class App:
             late.daemon = True
             return late.start()
         else:
-            what = data["label"] if data["kind"].startswith("gateway") or conf["phone_alert_names"] else "A staff badge"
+            what = data["label"] if data["kind"].startswith(("gateway", "anchor")) or conf["phone_alert_names"] else "A staff badge"
             msg = {"title": data["kind"].capitalize(), "message": what, "priority": 3}
         self._queue(msg)
 
@@ -121,25 +201,41 @@ class App:
                     self.phone_error = f"Phone alerts are not being delivered: {e}"
                     time.sleep(wait)
 
-    def intake(self, gateway, body):
-        gw = parser.norm_mac(gateway) or re.sub(r"[^a-z0-9_-]", "", gateway.lower())[:32]
+    def intake(self, sender, body, event="up"):
+        """A message from a gateway or, in the lab, from the network server. `sender`: the end of the address it came to."""
+        try:
+            message = json.loads(body)
+        except (ValueError, RecursionError):
+            message = None
+        now, empty = time.time(), body.strip() in (b"", b"[]", b"{}")
+        if self.engine.anchors:
+            if event != "up":           # ChirpStack also tells when a badge joins, and more: nothing to locate in there
+                return
+            reports = parser.reports(message, sender)
+            self.engine.came_through(parser.radio(message), now)
+            for r in reports:
+                self._note(r.badge, body, len(r.heard), not r.heard, now)
+                self.engine.report(r.badge, r.heard, r.battery, now)
+            if not reports and not empty:
+                self._note("unknown", body, 0, True, now)
+            return
+        gw = parser.norm_mac(sender) or re.sub(r"[^a-z0-9_-]", "", sender.lower())[:32]
         if not gw:
             raise Problem("Add the gateway's MAC address to the end of the address.")
-        try:
-            found = parser.parse(json.loads(body))
-        except (ValueError, RecursionError):
-            found = []
-        now, known = time.time(), self.engine.badges.keys() | self.engine.gateway_of.keys() | {gw}
-        odd = not found and body.strip() not in (b"", b"[]", b"{}")
+        found = parser.parse(message)
+        self._note(gw, body, len(found), not found and not empty, now)
+        self.engine.heard(gw, found, now)
+
+    def _note(self, sender, body, signals, odd, now):
+        known = self.engine.badges.keys() | self.engine.gateway_of.keys() | {sender}
         if odd:
-            self.engine.unread.append({"gateway": gw, "at": now, "text": parser.masked(body, known)})
-        if gw in self.arrived or len(self.arrived) < 200:
-            m = self.arrived.setdefault(gw, {"messages": 0, "signals": 0, "odd": 0, "text": ""})
+            self.engine.unread.append({"gateway": sender, "at": now, "text": parser.masked(body, known)})
+        if sender in self.arrived or len(self.arrived) < 200:
+            m = self.arrived.setdefault(sender, {"messages": 0, "signals": 0, "odd": 0, "text": ""})
             m["messages"] += 1
-            m["signals"] += len(found)
+            m["signals"] += signals
             m["odd"] += odd
             m["last"], m["text"] = now, parser.masked(body, known) if now < self.watching else ""
-        self.engine.heard(gw, found, now)
 
     def monitor(self, now):
         """For the technician: what has arrived from every gateway. The text of messages is kept only while somebody looks."""
@@ -183,7 +279,7 @@ def _digest(token):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version, server_version, sys_version, timeout = "HTTP/1.1", "StaffTracker", "", 60
-    app = None
+    apps, app = {}, None        # where the pages of each environment are: "" or "/lab"
 
     def log_message(self, *a):
         pass
@@ -222,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError, TimeoutError):
             self.close_connection = True
         except ValueError as e:
-            self.reply(400, {"error": str(e) if self.path.startswith(("/api/report", "/api/history")) else "That request could not be read."})
+            self.reply(400, {"error": str(e) if re.match(r"(/\w+)?/api/(report|history)", self.path) else "That request could not be read."})
         except Exception:
             oops()
             self.close_connection = True
@@ -231,24 +327,31 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = handle_any
 
     def dispatch(self):
-        app, url = self.app, urlsplit(self.path)
+        url = urlsplit(self.path)
         path, q = unquote(url.path), {k: v[0] for k, v in parse_qs(url.query).items()}
+        at = next((a for a in self.apps if a and (path == a or path.startswith(a + "/"))), "")
+        self.app = app = self.apps[at]
+        if at and path == at:
+            return self.reply(302, extra=[("Location", at + "/")])
+        path = path[len(at):]
         if app.demo and (self.headers.get("Host") or "").rsplit(":", 1)[0] not in ("localhost", "127.0.0.1"):
             raise Problem("The demo only answers on this computer.", 403)
         if path.startswith("/ingest/"):
-            return self.ingest(path)
+            return self.ingest(path, q)
         if self.command in ("GET", "HEAD") and not path.startswith("/api/") and not path.startswith("/plans/"):
             return self.static(path)
         if self.command not in ("GET", "HEAD") and self.headers.get("X-Tracker") != "1":
             self.close_connection = True
             raise Problem("Blocked: this request did not come from the dashboard.", 403)
-        cookie = re.search(r"(?:^|;\s*)session=([\w-]+)", self.headers.get("Cookie") or "")
+        cookie = re.search(rf"(?:^|;\s*){app.cookie}=([\w-]+)", self.headers.get("Cookie") or "")
         user = app.user_for(cookie and cookie.group(1))
         ip = self.client_address[0]
         fresh = not app.demo and not app.db.one("SELECT 1 FROM users")
         if path == "/api/me" and self.command == "GET":
             return self.reply(200, {"user": user, "demo": app.demo, "setup": fresh and ip in ("127.0.0.1", "::1"),
-                                    "waiting": fresh, "auto": app.auto, "site_name": app.engine.conf["site_name"]})
+                                    "waiting": fresh, "auto": app.auto, "site_name": app.engine.conf["site_name"],
+                                    "anchors": app.engine.anchors, "title": app.title,
+                                    "places": [{"at": a, "title": x.title} for a, x in self.apps.items()]})
         if path in ("/api/setup", "/api/login") and self.command == "POST":
             d = self.json(self.body(10_000))
             if path == "/api/setup":
@@ -258,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
             token = app.login(d, ip)
             secure = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
             return self.reply(200, {"ok": True}, extra=[("Set-Cookie",
-                              f"session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_S}{secure}")])
+                              f"{app.cookie}={token}; HttpOnly; SameSite=Strict; Path={app.at}/; Max-Age={SESSION_S}{secure}")])
         if not user:
             self.close_connection = True
             raise Problem("Sign in first.", 401)
@@ -298,14 +401,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError
         return d
 
-    def ingest(self, path):
+    def ingest(self, path, q):
         parts = path.split("/")[2:]
         body = self.body(2_000_000)
         if not parts or not hmac.compare_digest(parts[0].encode(), self.app.key.encode()):
             raise Problem("Wrong intake key.", 403)
         if len(parts) > 1 and parts[1] == "login":      # MOKO gateways call .../login first when a username is set
             return self.reply(200, {"ok": True})
-        self.app.intake(parts[1] if len(parts) > 1 else "", body)
+        self.app.intake(parts[1] if len(parts) > 1 else "", body, q.get("event", "up"))
         self.reply(200, {"ok": True})
 
     def static(self, path):
@@ -373,8 +476,10 @@ class Server(ThreadingHTTPServer):
         pass                                            # phones drop off Wi-Fi all the time
 
 
-def serve(app, host, port, cert=None, key=None):
-    httpd = Server((host, port), type("H", (Handler,), {"app": app}))
+def serve(apps, host, port, cert=None, key=None):
+    """`apps`: one App, or a list with the one at "/" first."""
+    apps = apps if isinstance(apps, list) else [apps]
+    httpd = Server((host, port), type("H", (Handler,), {"apps": {a.at: a for a in apps}, "app": apps[0]}))
     if cert:
         ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ctx.load_cert_chain(cert, key)

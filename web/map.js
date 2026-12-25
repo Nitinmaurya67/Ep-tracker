@@ -1,5 +1,5 @@
 // The floor plan: a picture, or a grid of metres, with areas, cables, gateways and people drawn over it.
-import { S, h, s, role, zone } from "./util.js";
+import { S, AT, h, s, role, zone } from "./util.js";
 import { route, flow, cableName, GEAR, gearState } from "./cables.js";
 
 export const inside = (x, y, poly) => {
@@ -11,6 +11,10 @@ export const inside = (x, y, poly) => {
   return hit;
 };
 export const still = matchMedia("(prefers-reduced-motion: reduce)");
+// The signs. A gateway listens: a diamond. An anchor calls: a hexagon with a dot. Both around 0,0 with "radius" r.
+export const hexagon = (r, props) => s("polygon", { points: Array.from({ length: 6 }, (_, i) => `${(r * Math.cos(i * Math.PI / 3)).toFixed(2)},${(r * Math.sin(i * Math.PI / 3)).toFixed(2)}`).join(" "), ...props });
+export const ART = { switch: "M-.95-.5h1.9v1h-1.9z M-.6 0h.2 M-.1 0h.2 M.4 0h.2", power: "M.25-.75-.35.12h.3L-.2.75l.6-.9H.1z", pc: "M-.8-.65h1.6v1h-1.6z M-.35.7h.7 M0 .35v.35",
+  gateway: "M0 .8V-.15 M-.3.8h.6 M-.36-.5a.5.5 0 0 0 0 .7 M.36-.5a.5.5 0 0 1 0 .7 M-.66-.78a.9.9 0 0 0 0 1.26 M.66-.78a.9.9 0 0 1 0 1.26" };
 
 let pen;
 function wide(text) {       // width in pixels of a name on its tag
@@ -18,27 +22,29 @@ function wide(text) {       // width in pixels of a name on its tag
   return pen.measureText(text).width;
 }
 const short = name => name.length > 14 ? name.slice(0, 13) + "…" : name;
-const LAYERS = ["areas", "reach", "cables", "links", "spots", "gear", "gateways", "names", "dots", "tags", "top", "ruler"];      // bottom to top
+const LAYERS = ["areas", "reach", "cables", "links", "waves", "spots", "gear", "gateways", "names", "dots", "tags", "top", "ruler"];      // bottom to top
 
 export class PlanMap {
   constructor({ crop = false, onresize } = {}) {
     const plan = this.plan = S.cfg.plans.find(p => p.id === S.plan), { w, h: high } = plan;
     for (const name of LAYERS) this[name] = s("g");
     this.svg = s("svg", { role: "group", "aria-label": `Floor plan: ${plan.name}` }, plan.file ? null : this.squares(), ...LAYERS.map(name => this[name]));
-    this.img = plan.file && h("img", { src: `/plans/${plan.file}`, alt: "", draggable: false });
+    this.img = plan.file && h("img", { src: `${AT}/plans/${plan.file}`, alt: "", draggable: false });
     this.el = h("div", { className: "map" }, this.img, this.svg);
-    let box = [0, 0, w, high];
+    const edge = plan.file ? 0 : Math.max(w, high) * .016;       // a margin around a plan without a picture, so that what hangs on an outer wall is not cut in half
+    let box = [-edge, -edge, w + 2 * edge, high + 2 * edge];
     const mine = list => list.filter(x => x.plan_id === plan.id);
     const pts = [...this.zones().flatMap(z => z.points), ...mine(S.cfg.gateways).map(g => [g.x, g.y]), ...mine(S.cfg.equipment).map(g => [g.x, g.y]), ...mine(S.cfg.cables).flatMap(route)];
     if (crop && this.zones().length) {
       const xs = pts.map(p => p[0] * w), ys = pts.map(p => p[1] * high), pad = w * .025;
-      const x = Math.max(0, Math.min(...xs) - pad), y = Math.max(0, Math.min(...ys) - pad);
-      box = [x, y, Math.min(w, Math.max(...xs) + pad) - x, Math.min(high, Math.max(...ys) + pad) - y];
+      const x = Math.max(-edge, Math.min(...xs) - pad), y = Math.max(-edge, Math.min(...ys) - pad);
+      box = [x, y, Math.min(w + edge, Math.max(...xs) + pad) - x, Math.min(high + edge, Math.max(...ys) + pad) - y];
     }
     this.box = box;
     this.svg.setAttribute("viewBox", box.join(" "));
     this.el.style.setProperty("--ratio", box[2] / box[3]);
     if (this.img) Object.assign(this.img.style, { width: `${w / box[2] * 100}%`, height: `${high / box[3] * 100}%`, left: `${-box[0] / box[2] * 100}%`, top: `${-box[1] / box[3] * 100}%` });
+    this.drop = !S.me.anchors ? 16 : crop ? 27 : 44;        // area names keep clear of the anchors on the wall above, and of their names
     this.placed = new Map();
     this.watch = new ResizeObserver(() => { if (this.el.isConnected) onresize?.(); });
     this.watch.observe(this.svg);
@@ -68,33 +74,34 @@ export class PlanMap {
     this.names.replaceChildren(...this.zones().map(z => {
       const pts = z.points.map(p => this.xy(p)), y = Math.min(...pts.map(p => p[1]));
       const x = Math.min(...pts.filter(p => p[1] < y + 1).map(p => p[0]));
-      return s("text", { x: x + 6 * px, y: y + 16 * px, class: "zname", "font-size": 12.5 * px, "stroke-width": 3 * px }, z.name);
+      return s("text", { x: x + 6 * px, y: y + this.drop * px, class: "zname", "font-size": 12.5 * px, "stroke-width": 3 * px }, z.name);
     }));
   }
 
   // ---------- gateways, what they are plugged into, and cables ----------
   drawGateways(props = () => ({}), labels) {
-    const px = this.px, r = 6.5 * px, live = id => S.live?.gateways.find(x => x.id === id);
+    const px = this.px, r = 6.5 * px, { anchors } = S.me, live = id => S.live?.gateways.find(x => x.id === id);
     this.gateways.replaceChildren(...S.cfg.gateways.filter(g => g.plan_id === this.plan.id).map(g => {
-      const [x, y] = this.xy([g.x, g.y]), state = !g.mac ? "planned" : live(g.id)?.online ?? true ? "" : "off";
+      const [x, y] = this.xy([g.x, g.y]), state = !g.mac ? "planned" : live(g.id)?.online ?? true ? "" : anchors && !live(g.id).last ? "planned" : "off";
       const own = props(g);
       return s("g", { ...own, class: `gwicon ${own.class || ""}`, transform: `translate(${x} ${y})`, "data-gw": g.id },
         s("circle", { r: r * 2.6, fill: "transparent" }),
-        s("rect", { x: -r, y: -r, width: 2 * r, height: 2 * r, transform: "rotate(45)", class: `gw ${state}` }),
-        labels && this.sign(g.name, 24 * px, px),
-        s("title", {}, `Gateway: ${g.name}${{ planned: " (planned)", off: " (offline)" }[state] || ""}`));
+        ...anchors ? [hexagon(r * 1.25, { class: `gw ${state}` }), s("circle", { r: r * .4, class: `gwdot ${state}` })]
+          : [s("rect", { x: -r, y: -r, width: 2 * r, height: 2 * r, transform: "rotate(45)", class: `gw ${state}` })],
+        labels && this.sign(g.name, this.low(y) ? -13 * px : 24 * px, px),
+        s("title", {}, `${anchors ? "Anchor" : "Gateway"}: ${g.name}${{ planned: g.mac ? " (not heard yet)" : " (planned)", off: anchors ? " (not heard)" : " (offline)" }[state] || ""}`));
     }));
   }
+  low(y) { return y > this.box[1] + this.box[3] - 30 * this.px; }       // so close to the lower edge that a name has to go above
   sign(text, y, px) { return s("text", { y, "text-anchor": "middle", class: "sign", "font-size": 12 * px, "stroke-width": 3 * px }, text); }
   drawGear(props = () => ({}), labels) {
     const px = this.px, a = 10 * px;
-    const art = { switch: "M-.95-.5h1.9v1h-1.9z M-.6 0h.2 M-.1 0h.2 M.4 0h.2", power: "M.25-.75-.35.12h.3L-.2.75l.6-.9H.1z", pc: "M-.8-.65h1.6v1h-1.6z M-.35.7h.7 M0 .35v.35" };
     this.gear.replaceChildren(...S.cfg.equipment.filter(e => e.plan_id === this.plan.id).map(e => {
       const [x, y] = this.xy([e.x, e.y]);
       const own = props(e);
       return s("g", { ...own, class: `gearicon ${gearState(e)} ${own.class || ""}`, transform: `translate(${x} ${y})`, "data-gear": e.id },
-        s("circle", { r: a * 1.25, class: "plate" }), s("path", { d: art[e.kind], transform: `scale(${a * .92})`, class: `art ${e.kind}` }),
-        labels && this.sign(e.name, a + 15 * px, px), s("title", {}, `${GEAR[e.kind]}: ${e.name}`));
+        s("circle", { r: a * 1.25, class: "plate" }), s("path", { d: ART[e.kind], transform: `scale(${a * .92})`, class: `art ${e.kind}` }),
+        labels && this.sign(e.name, this.low(y) ? -a - 6 * px : a + 15 * px, px), s("title", {}, `${GEAR[e.kind]}: ${e.name}`));
     }));
   }
   // kinds: which to show. What flows goes from the source to the device; a line that lost its device stands still.

@@ -1,5 +1,5 @@
 // Distances on the plan, and its scale: without the right scale every distance is wrong.
-import { S, h, api, guard, field, pick, far, phone } from "./util.js";
+import { S, h, api, guard, field, pick, far, phone, word } from "./util.js";
 import { P, changed } from "./bench.js";
 import { apart, KINDS } from "./cables.js";
 import { Ruler } from "./ruler.js";
@@ -7,7 +7,7 @@ let ruler, map, line, from;
 
 export function open() { close(); }
 export function close() { ruler = map = line = null; }
-export function bar() { return [h("span", {}, "Drag from one gateway to another, or between any two points."), line && h("button", { onclick: () => { line = null; ruler.clear(); P.show(); } }, "Clear")]; }
+export function bar() { return [h("span", {}, word("Drag from one gateway to another, or between any two points.")), line && h("button", { onclick: () => { line = null; ruler.clear(); P.show(); } }, "Clear")]; }
 export function draw() {
   if (map !== P.map) { map = P.map; ruler = new Ruler(map, { free: true, told: P.tell }); map.el.classList.add("draw"); }
   map.drawAreas(() => "quiet"); map.drawCables(Object.keys(KINDS)); map.drawGear(() => ({ class: "rule" }), !phone.matches); map.drawGateways(() => ({ class: "rule" }), !phone.matches);
@@ -29,7 +29,7 @@ export function side() {
     h("ol", { className: "steps" }, h("li", {}, "Measure one long wall with a tape."), h("li", {}, "Drag a line along that wall on the plan."), h("li", {}, "Type its real length.")),
     h("form", { onsubmit: e => { e.preventDefault(); const old = plan.m_per_px, known = !!plan.scale_checked; set(Number(real.value) / line.px, "Scale saved", () => api("PUT", `/api/plans/${plan.id}`, { m_per_px: old, checked: known })); } },
       field("Real length of the line (m)", real), h("button", { className: "main", disabled: !line }, "Save scale"))),
-    h("section", {}, h("h2", {}, "Between gateways"), list.length < 2 ? h("p", { className: "soft" }, "Place at least two gateways to see their distances.") : between(list))];
+    h("section", {}, h("h2", {}, word("Between gateways")), list.length < 2 ? h("p", { className: "soft" }, word("Place at least two gateways to see their distances.")) : between(list))];
 }
 // All distances from one gateway, nearest first. A click shows the line on the plan.
 function between(list) {
@@ -37,5 +37,5 @@ function between(list) {
   const rest = list.filter(g => g !== one).map(g => [g, apart([one.x, one.y], [g.x, g.y], plan)]).sort((a, b) => a[1] - b[1]);
   return [field("From", pick(list.map(g => [g.id, g.name]), one.id, { onchange: e => { from = e.target.value; P.side(); } })),
     h("ul", { className: "plain list" }, rest.map(([g, m]) => h("li", {}, h("button", { onclick: () => { ruler.between(one, g); line = null; P.bar(); } }, h("span", {}, g.name), h("span", { className: "soft" }, far(m)))))),
-    h("p", { className: "soft" }, "Straight across the plan. For good accuracy, gateways hang 8 to 15 m apart, and every room with walls has its own.")];
+    h("p", { className: "soft" }, S.me.anchors ? "Straight across the plan, not counting the height." : "Straight across the plan. For good accuracy, gateways hang 8 to 15 m apart, and every room with walls has its own.")];
 }

@@ -16,7 +16,7 @@ export function render(m) {
       table(["Name", "Group", "Badge", ""], items.map(p => [p.name, group(p), badge(p), edit(p, item)]), "Trolleys, tool boxes and other things can wear a badge too. They get rules like staff do, and are shown day and night.")),
     h("section", {}, h("div", { className: "head" }, h("h2", {}, "Who may go where"), h("button", { onclick: guard(() => editRole()) }, "Add role or group")), matrix())));
 }
-const done = async t => { await reload(); render(main); toast(t); };
+const done = async t => { await reload(); if (/^#staff/.test(location.hash)) render(main); toast(t); };
 
 // ---------- rules: one row per role, one column per area, changed right there ----------
 function matrix() {
@@ -49,22 +49,24 @@ async function editRole(r) {
 }
 
 // ---------- people and items ----------
-function badgeField(value) {           // the address, or the loudest badge held next to a gateway
-  const input = h("input", { value: mac(value) || "", placeholder: "C4:9A:01:22:3B:4F" }), near = h("div");
+function badgeField(value) {           // the address, or the loudest badge held next to a gateway. In the lab: a badge that reported lately
+  const { anchors } = S.me, wait = anchors ? "Switch the badge on. It is listed as soon as its first report comes in…" : "Hold the badge right next to a gateway…";
+  const input = h("input", { value: mac(value) || "", placeholder: anchors ? "70B3D57ED0001234" : "C4:9A:01:22:3B:4F" }), near = h("div");
   let timer;
   const stop = () => { clearInterval(timer); put(near); };
   const find = guard(async () => {
     await api("POST", "/api/pair", {}); clearInterval(timer);
-    put(near, h("p", { className: "hint" }, "Hold the badge right next to a gateway…"));
+    put(near, h("p", { className: "hint" }, wait));
     timer = setInterval(guard(async () => {
       if (!near.isConnected) return clearInterval(timer);
       const x = await api("GET", "/api/pair");
-      put(near, h("p", { className: "hint" }, x.found.length ? "Loudest first. The badge you are holding should be at the top." : `Hold the badge right next to a gateway… ${x.left} s`),
-        h("ul", { className: "plain" }, x.found.map(y => h("li", {}, h("button", { type: "button", className: "link", onclick: () => { input.value = mac(y.badge); stop(); } }, mac(y.badge)), ` ${Math.round(y.rssi)} dBm${y.owner ? `, ${y.owner}` : ""}`))));
+      put(near, h("p", { className: "hint" }, x.found.length ? anchors ? "Badges that reported lately, those without an owner first." : "Loudest first. The badge you are holding should be at the top." : `${wait} ${x.left} s`),
+        h("ul", { className: "plain" }, x.found.map(y => h("li", {}, h("button", { type: "button", className: "link", onclick: () => { input.value = mac(y.badge); stop(); } }, mac(y.badge)), anchors ? ` ${y.ago} s ago${y.rssi == null ? ", heard no anchor" : ""}` : ` ${Math.round(y.rssi)} dBm`, `${y.owner ? `, ${y.owner}` : ""}`))));
       if (!x.left) clearInterval(timer);
     }), 1000);
   });
-  return { input, el: [field("Badge address", input), h("button", { type: "button", onclick: find }, "Find badge nearby"), near] };
+  return { input, el: [anchors ? field("Badge number (DevEUI)", input, "16 letters and digits, on the badge or its box. It has to be a badge that listens and sends by LoRaWAN.") : field("Badge address", input),
+    h("button", { type: "button", onclick: find }, anchors ? "Find a new badge" : "Find badge nearby"), near] };
 }
 async function saved(p, what, kind) {
   if (what === "delete") {
@@ -75,8 +77,8 @@ async function saved(p, what, kind) {
 }
 const send = (p, body) => api(p ? "PUT" : "POST", p ? `/api/staff/${p.id}` : "/api/staff", body);
 
-async function person(p) {
-  const f = p || { name: "", role_id: S.cfg.roles[0]?.id, badge: "", shift_start: "09:00", shift_end: "18:00", days: "123456", notice_date: "" };
+export async function person(p, badgeFound = "") {
+  const f = p || { name: "", role_id: S.cfg.roles[0]?.id, badge: badgeFound, shift_start: "09:00", shift_end: "18:00", days: "123456", notice_date: "" };
   if (!f.role_id) throw new Error("Add a role first.");
   const name = h("input", { value: f.name, maxLength: 60 }), r = pick(S.cfg.roles.map(x => [x.id, x.name]), f.role_id), badge = badgeField(f.badge);
   const a = h("input", { type: "time", value: f.shift_start }), b = h("input", { type: "time", value: f.shift_end }), notice = h("input", { type: "date", value: f.notice_date || "" });

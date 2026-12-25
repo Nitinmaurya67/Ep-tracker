@@ -1,5 +1,5 @@
 // What the ways of working on a floor plan share: the map, the panel beside it, and taking changes back.
-import { S, h, api, reload, guard, toast, table, zone } from "./util.js";
+import { S, h, api, reload, guard, toast, table, zone, word } from "./util.js";
 
 // map: the PlanMap; tell(text): the line under it; show(): draw everything again; side(), draw(), bar(): only that part.
 export const P = { map: null };
@@ -26,7 +26,7 @@ export const takeBack = guard(async () => {
 // ---------- how well every area should be recognised ----------
 let known = {}, asked;
 export function forecast() {          // {area id: {right, mixed, mixed_share}} or null while it is being worked out
-  const key = JSON.stringify([S.plan, S.cfg.plans, S.cfg.zones.map(z => [z.id, z.points]), S.cfg.gateways.map(g => [g.id, g.x, g.y, g.height, g.at_1m, g.loss, g.moved]), S.cfg.spots.length]);
+  const key = JSON.stringify([S.plan, S.cfg.plans, S.cfg.zones.map(z => [z.id, z.points]), S.cfg.gateways.map(g => [g.id, g.x, g.y, g.height, g.at_1m, g.loss, g.moved]), S.cfg.spots.length, S.live?.training?.[S.plan]?.rounds.filter(r => r[2]).at(-1)]);
   if (known.key === key) return known.areas;
   if (asked !== key) {
     asked = key;
@@ -36,7 +36,7 @@ export function forecast() {          // {area id: {right, mixed, mixed_share}} 
 }
 export function outlook(extra) {       // the table. extra(area): one more cell, for example how much has been taught
   const areas = forecast(), zones = P.map.zones();
-  if (!zones.length || !S.cfg.gateways.some(g => g.plan_id === S.plan)) return h("p", { className: "soft" }, "Draw areas and place gateways first. Then this shows how well each area should be recognised.");
+  if (!zones.length || !S.cfg.gateways.some(g => g.plan_id === S.plan)) return h("p", { className: "soft" }, word("Draw areas and place gateways first. Then this shows how well each area should be recognised."));
   return table(["Area", "Recognised", ...extra ? ["#Taught"] : []], zones.map(z => {
     const f = areas?.[z.id], share = f && Math.round(100 * f.right);
     return [z.name, !f ? h("span", { className: "soft" }, areas ? "Too small" : "Working it out…") : [h("span", { className: share < 80 ? "warn" : "" }, `${share}%`), bar(f.right),

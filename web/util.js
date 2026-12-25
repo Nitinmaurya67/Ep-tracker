@@ -1,6 +1,9 @@
 // Small helpers shared by every screen.
 export const S = { cfg: null, live: null, me: null, plan: null };
 export const phone = matchMedia("(max-width: 900px)");
+export const AT = document.documentElement.dataset.place ? `/${document.documentElement.dataset.place}` : "";      // which environment this page belongs to
+// In the lab, anchors hang where the resort has gateways. The one gateway there is called "LoRaWAN gateway" and is never put through this.
+export const word = text => !S.me?.anchors ? text : text.replace(/\b([Aa]) gateway/g, "$1n anchor").replace(/gateway/g, "anchor").replace(/Gateway/g, "Anchor");
 
 export function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -33,8 +36,8 @@ export function s(tag, props = {}, ...kids) {
 export async function api(method, path, body, raw) {
   let r;
   try {
-    r = await fetch(path, { method, headers: { "X-Tracker": "1" }, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
-  } catch { throw new Error("The server did not answer. Check that it is running and that you are on the resort network."); }
+    r = await fetch(AT + path, { method, headers: { "X-Tracker": "1" }, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
+  } catch { throw new Error("The server did not answer. Check that it is running and that you are on the same network."); }
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && !path.endsWith("login")) { location.reload(); }
   if (!r.ok) throw new Error(data.error || "That did not work. Try again.");
@@ -77,10 +80,11 @@ export const form = (title, content, save, label = "Save", extra) => dialog(clos
 export const pick = (options, value, props = {}) => h("select", props,
   options.map(([v, t]) => h("option", { value: v, selected: String(v) === String(value) }, t)));
 
-// What this device remembers: which layers are shown, sound, light or dark.
+// What this device remembers: which layers are shown, sound, light or dark. The colours count everywhere, the rest for one environment.
+const slot = key => key === "theme" ? key : AT + key;
 export const store = {
-  get(key, usual) { try { return JSON.parse(localStorage[key]) ?? usual; } catch { return usual; } },
-  set(key, value) { try { localStorage[key] = JSON.stringify(value); } catch { /* private window: just not remembered */ } } };
+  get(key, usual) { try { return JSON.parse(localStorage[slot(key)]) ?? usual; } catch { return usual; } },
+  set(key, value) { try { localStorage[slot(key)] = JSON.stringify(value); } catch { /* private window: just not remembered */ } } };
 
 export const by = (list, id) => list.find(x => x.id === Number(id) || x.id === id);
 export const role = id => by(S.cfg.roles, id);
@@ -98,7 +102,10 @@ export function span(sec) {
   return `${Math.floor(sec / 3600)} h ${Math.floor(sec % 3600 / 60)} min`;
 }
 export const far = m => `${m < 19.95 ? m.toFixed(1) : Math.round(m)} m`;
-export const mac = b => b && /^[0-9a-f]{12}$/.test(b) ? b.toUpperCase().match(/../g).join(":") : b;
+export const mac = b => !b ? b : /^[0-9a-f]{12}$/.test(b) ? b.toUpperCase().match(/../g).join(":") : /^[0-9a-f]{16}$/.test(b) ? b.toUpperCase() : b;     // the second: a DevEUI
+export const minutes = spots => Math.ceil(spots * ((S.live?.spot_s ?? 10) + 10) / 60);       // to teach that many: listening, and walking to the next
+// Whose badge may be worn for teaching and testing: an item's, or that of somebody who was told in writing.
+export const wearable = () => S.cfg.staff.filter(p => p.badge && (p.kind === "item" || p.notice_date));
 export function planPicker(onchange) {
   return S.cfg.plans.length > 1 && h("label", {}, h("span", {}, "Floor plan"),
     pick(S.cfg.plans.map(p => [p.id, p.name]), S.plan, { onchange: e => { S.plan = Number(e.target.value); onchange(); } }));

@@ -1,4 +1,4 @@
-"""Start the staff tracker.
+"""Start the staff tracker: the resort at http://localhost:8080/ and, separate from it, the lab at /lab/.
 
     python run.py --demo     try it with invented staff (this computer only)
     python run.py            the real system
@@ -7,12 +7,11 @@
 """
 import argparse
 import os
-import socket
 import sys
 import time
 from pathlib import Path
 
-from tracker import demo, host as pc, mqtt_in, seed
+from tracker import demo, host as pc, lab, seed
 from tracker.db import DB
 from tracker.server import App, serve
 
@@ -27,11 +26,6 @@ def main():
     a.add_argument("--data", default=str(HERE / "data"), help="folder for the database and floor plans")
     a.add_argument("--cert", help="HTTPS certificate file")
     a.add_argument("--key", help="HTTPS key file")
-    a.add_argument("--mqtt", metavar="HOST", help="also read gateway messages from this MQTT broker")
-    a.add_argument("--mqtt-port", type=int, default=1883)
-    a.add_argument("--mqtt-topic", default="/gw/pub/+")
-    a.add_argument("--mqtt-user", help="the password is read from the MQTT_PASSWORD environment variable")
-    a.add_argument("--mqtt-tls", action="store_true")
     a.add_argument("--autostart", choices=("on", "off"), help="start with Windows, with the other options given here")
     a.add_argument("--backup", metavar="FOLDER", help="copy the database and floor plans there, then stop")
     a.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)       # set when Windows starts it
@@ -48,11 +42,8 @@ def main():
     if o.autostart:
         if o.demo:
             raise SystemExit("Only the real system can start with Windows, not the demo.")
-        given = [n for n in ("port", "host", "data", "cert", "key", "mqtt", "mqtt_port", "mqtt_topic", "mqtt_user")
-                 if getattr(o, n) != a.get_default(n)]
-        options = [x for n in given for x in ("--" + n.replace("_", "-"), str(getattr(o, n)))] + ["--mqtt-tls"] * o.mqtt_tls
-        if o.mqtt_user:
-            print("Save MQTT_PASSWORD as a Windows user variable first, or the automatic start cannot sign in to the broker.")
+        given = [n for n in ("port", "host", "data", "cert", "key") if getattr(o, n) != a.get_default(n)]
+        options = [x for n in given for x in ("--" + n, str(getattr(o, n)))]
         raise SystemExit(0 if pc.autostart(o.autostart == "on", HERE / "run.py", options, f"{scheme}://localhost:{o.port}", o.cert) else 1)
 
     data.mkdir(parents=True, exist_ok=True)
@@ -66,33 +57,35 @@ def main():
         print(time.strftime("%Y-%m-%d %H:%M:%S"), "Started by Windows")
     host = "127.0.0.1" if o.demo else o.host
     if o.demo:
-        for f in data.glob("demo.db*"):         # the demo starts fresh every time
-            f.unlink()
         print("Preparing the demo...", flush=True)
-    db = DB(str(data / ("demo.db" if o.demo else "tracker.db")))
-    world = demo.prepare(db) if o.demo else seed.seed(db)
-    app = App(db, data, o.demo, o.auto)
+    apps, worlds = [], []
+    for folder, setup, more in ((data, demo if o.demo else seed, {}), (data / "lab", lab, {"at": "/lab", "title": "Lab", "anchors": True})):
+        folder.mkdir(exist_ok=True)             # nothing is shared: each has its own database, plans, accounts and address key
+        for f in folder.glob("demo.db*") if o.demo else ():         # the demo starts fresh every time
+            f.unlink()
+        db = DB(str(folder / ("demo.db" if o.demo else "tracker.db")))
+        worlds.append(setup.prepare(db) if o.demo else setup.seed(db))
+        apps.append(App(db, folder, o.demo, o.auto, **more))
     try:
-        httpd = serve(app, host, o.port, o.cert, o.key)
+        httpd = serve(apps, host, o.port, o.cert, o.key)
     except OSError as e:
         raise SystemExit(f"Port {o.port} cannot be used ({e}). Another program may be using it. Try --port {o.port + 1}")
-    app.start()
-    if o.mqtt:
-        mqtt_in.start(app, o.mqtt, o.mqtt_port, o.mqtt_topic, o.mqtt_user, os.environ.get("MQTT_PASSWORD"), o.mqtt_tls)
+    for app in apps:
+        app.host = host
+        app.start()
     if o.demo:
-        demo.run(app, o.port, world)
-    print(f"Open {scheme}://localhost:{o.port} on this computer", flush=True)
+        demo.run(apps[0], o.port, worlds[0])
+        lab.run(apps[1], o.port, worlds[1])
+    print(f"Open {scheme}://localhost:{o.port} on this computer. The lab is at {scheme}://localhost:{o.port}/lab/", flush=True)
     if not o.demo and host == "0.0.0.0":
-        try:
-            print(f"On phones and other computers here: {scheme}://{socket.gethostbyname(socket.gethostname())}:{o.port}", flush=True)
-        except OSError:
-            pass
+        print(f"On phones and other computers here: {scheme}://{pc.address()}:{o.port}", flush=True)
         if os.name == "nt" and not o.auto:
             print("It stops when this window closes. To start it with Windows instead: python run.py --autostart on", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        app.running = False
+        for app in apps:
+            app.stop()
 
 
 if __name__ == "__main__":

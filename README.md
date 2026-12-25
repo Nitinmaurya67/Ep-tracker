@@ -4,6 +4,19 @@ Shows which area each on-duty staff member is in, checks it against their role, 
 Trolleys and other items can wear a badge too. The same plan shows the gateways, their PoE and power cables, and distances in metres.
 Runs on one PC at the resort. Needs only Python 3.10 or newer; no internet and no extra packages.
 
+One program, two separate environments. Switch between them at the top left:
+
+| | Resort | Lab |
+|---|---|---|
+| Address | http://localhost:8080/ (teal header) | http://localhost:8080/lab/ (violet header) |
+| On the walls | MOKO gateways that listen | MOKO L04 anchors that only call |
+| Badges | Only call (MOKO M4) | Listen, and report by LoRaWAN |
+| Gateways | Six or more | One |
+| Map updates | Every second | Every 10 seconds or so |
+
+Each has its own database, accounts, people, plan, reports and message address. Nothing done in one can change the other.
+The sections up to "Movement history" are about the resort. The lab has its own section below.
+
 | Command | What it does |
 |---|---|
 | `python run.py --demo` | Demo with invented staff, this computer only: http://localhost:8080 |
@@ -11,7 +24,8 @@ Runs on one PC at the resort. Needs only Python 3.10 or newer; no internet and n
 | `python run.py --autostart on` | Starts the real system with Windows from now on (`off` to undo) |
 | `python run.py --backup D:\Backup` | Copies the data, also while the system is running |
 | `python -m unittest` | Automated tests |
-| `python -m tests.evaluate` | Simulated accuracy, alert speed and false alarms (about five minutes) |
+| `python -m tests.evaluate` | Simulated accuracy, alert speed and false alarms of the resort (about five minutes) |
+| `python -m tests.evaluate_lab` | The same for the lab (about two minutes). Options: `anchors=8 pairs=0 every=10 seeds=12` |
 
 ## Hardware
 
@@ -23,7 +37,7 @@ Runs on one PC at the resort. Needs only Python 3.10 or newer; no internet and n
 | Always-on PC with a fixed network address | Runs this program |
 
 - The gateway is IP20 and rated to 45 °C: keep it away from cooking heat, steam and washing, and put the outdoor one in a weatherproof plastic box (not metal, which blocks the signal).
-- Dragino LoRaWAN sensors and LoRaWAN gateways are not part of this. They cannot hear BLE badges.
+- Dragino LoRaWAN sensors and LoRaWAN gateways are not part of the resort setup. They cannot hear BLE badges.
 - The supplied plan's outside labels (8 m, 5 m) do not match its 1.2 m table spacing, which suggests roughly 12 x 12 m. Measure one real wall and set the scale (Floor plan, Measure) before buying cables.
 
 ## Setting it up
@@ -54,10 +68,30 @@ If the Devices page shows "Messages that could not be read", the gateway uses fi
 
 The dashboard works in any phone browser and shows alerts while it is open. For alerts with the page closed, install the free ntfy app and put an ntfy topic address in Settings, preferably from your own ntfy server. Names are left out of these messages unless you turn them on.
 
-### HTTPS and MQTT (optional)
+### Available gateways and badges
+
+- **Devices page, "Available gateways":** every gateway that reaches this program but is not in use yet shows up by itself. Choose which place on the plan it is, or "A new place on the plan", and press **Connect**.
+- **"Available badges":** press "Look for badges" and hold the new badge next to a gateway. Choose who gets it. In the lab, new badges show up by themselves with their first report.
+- In the resort, unknown Bluetooth devices are looked at only for half a minute after somebody presses that button. Guests' phones are never listed otherwise.
+
+### MQTT (optional)
+
+Off until you turn it on in **Settings, MQTT**. Port 1884 and the topic `/v1/devices/me/telemetry` are filled in already. No extra package is needed. The resort and the lab each have their own switch and can share the port.
+
+| Choice | When |
+|---|---|
+| **Gateways connect straight to this PC** | Simplest: no other program is needed. Settings shows what to enter in the gateway |
+| **Read from a broker that runs already** | When a broker such as Mosquitto runs on port 1884 already. Two programs cannot share one port |
+
+- **A new gateway has to be connected once.** It shows up under Available gateways, and nothing it sends counts before an administrator presses Connect. Give every gateway a user name and password: they are how this program knows it again.
+- **One topic for all gateways:** then every message has to say which gateway sent it. This program looks for the gateway's address in the message, then at the end of the topic, then in the name (client ID) the gateway connects with. If the Devices page shows "Messages that could not be read", set the client ID of each gateway to its MAC address. MOKO's usual topics end with that address.
+- **ThingsBoard:** `v1/devices/me/telemetry` is the topic on which devices send to ThingsBoard, with an access token as the user name ([source](https://thingsboard.io/docs/edge/reference/mqtt-api)). ThingsBoard keeps these messages to itself, so this program cannot read them there. Let the gateways send to this PC.
+- MQTT without encryption can be read by others in the same network. Keep gateways on a network that guests cannot join.
+- Allow the port in Windows Firewall for private networks.
+
+### HTTPS (optional)
 
 `--cert FILE --key FILE` turns on HTTPS. Use it before allowing sign-in over Wi-Fi that guests can also join; better still, keep this system on a separate staff network.
-`--mqtt HOST` also reads from an MQTT broker (needs `python -m pip install paho-mqtt`). The topic must end with the gateway MAC, as MOKO's default `/gw/pub/<mac>` does.
 
 ## Daily use
 
@@ -82,48 +116,141 @@ The dashboard works in any phone browser and shows alerts while it is open. For 
 1. **Set the scale** (Measure).
 2. **Hang the gateways well:** 2.5 to 3.5 m high, in the open, not on metal or above a ceiling. One in every room with walls, and gateways around the edge, so that people are between them and not outside.
 3. **Teach about one spot per 5 m²** (Accuracy). Wear a badge like staff do, tap where you stand, and turn around once for 10 seconds. If a gateway really moves, the page says which spots to teach again. Correcting its place on the plan does not need new teaching.
-4. **Do the walk test.** Walk through all areas and tap where you are. It gives the real percentage for every area. Nothing else does.
-5. **If an area stays weak,** in order of effect in the simulation:
+4. **Do the walk test.** With the badge's owner on duty, walk through all areas and tap where you are. "Pause" stops it while you do something else. It gives the real percentage for every area. Nothing else does.
+5. **If an area stays weak,** in order of effect in the simulation (tried with an earlier version, before self-training):
    - Make one area out of two that have no wall between them. Bar and host desk as one: about 3 to 4 points more.
    - Add one or two gateways near the weak border. Eight instead of six: about 2 to 4 points more. Only moving the six around brought nothing.
    - Choose "Short visits" instead of "Not allowed" where people often work right next to the border. This does not improve the location, but it stops false alarms.
-6. **Alerts:** every area can be set to quick, normal or careful. After three false alarms in a week the program offers the next more careful setting.
+6. **Leave self-training on.** See below.
+7. **Alerts:** every area can be set to quick, normal or careful. After three false alarms in a week the program offers the next more careful setting.
 
 "Signal test" on the Devices page is optional. It measures with a tape how a signal weakens with distance in your building, which helps areas that are not taught yet.
 
+### Self-training
+
+The program also gets better by itself while people work, in the resort and in the lab. Floor plan, Accuracy shows every round as a bar, and has the switch and "Start over".
+
+1. **Collect.** It notes what was heard lately, in memory only and without names.
+2. **Guess and compare.** From where people most likely are, it guesses what will be heard next, and compares that with what is really heard.
+3. **Correct.** From the mistakes it corrects its map of the signals: how strong each gateway or anchor is in each part of the plan.
+4. **Prove it.** The corrected map has to guess the last third of the signals, which it has not seen before, clearly better than the old one. If it does not, it is thrown away.
+
+| | Resort | Lab |
+|---|---|---|
+| One round | 1,500 signals, about 5 minutes with 5 people | 450 reports, about 15 minutes with 5 people |
+| Wait between rounds | At least 10 minutes | At least 10 minutes |
+| What one signal counts | Little, because signals a second apart are nearly the same | More, because reports are about 10 seconds apart |
+| Right area, nothing taught | 75% without, 82% with self-training (8 points more, give or take 3) | 73% without, 79% with it (6 points more, give or take 3) |
+| Right area, everything taught | 88% without, 89% with it (no clear difference) | Not tried |
+
+The percentages are simulated, each in 9 made-up buildings or rooms, after 30 minutes of learning in the resort and 50 in the lab.
+
+- **It does not replace the walk test.** It only knows that it guesses signals better, not that the area is right.
+- **It saves teaching, but not all of it.** Teach at least the areas that stay weak.
+- **Privacy:** what it keeps are averages for each gateway and part of the plan. Nothing is learned from private areas, or from people off duty.
+- **After a gateway is moved,** what was learned about it is forgotten and learned again.
+- **Why not reinforcement learning?** That needs a reward after every guess, and nobody tells the program whether the area was right. So it learns from what it can check by itself: the next signals. The method is called expectation maximisation. Others have done this too: 15 minutes of walking without marked places made a [2018 system](https://www.mdpi.com/1424-8220/19/4/752) 28.6% more exact, and a [2007 paper](https://cse.hkust.edu.hk/~qyang/Docs/2007/XiaoYongChaiTCM07.pdf) needed fewer taught places.
+
 ## What to expect
 
-**These figures come from a radio simulation of your floor plan, not from your building.** No real gateway or badge has been connected yet. The simulation follows published measurements where they exist and assumes trouble where they do not (badges that differ, furniture, changes after the teaching). It covers 42 made-up buildings and 52 staff-hours of people who go where they may. Repeat it with `python -m tests.evaluate`.
+**These figures come from a radio simulation of your floor plan, not from your building.** No real gateway or badge has been connected yet. The simulation follows published measurements where they exist and assumes trouble where they do not (badges that differ, furniture, changes after the teaching). It covers 12 made-up buildings, with spots taught as described above and no self-training yet. Repeat it with `python -m tests.evaluate`.
 
 | Goal | In the simulation | Reached? |
 |---|---|---|
-| Right area 95% of the time | Rooms with walls (kitchen, outdoor seating) 97%. Open areas: bar and host desk about 80%, dining area 75%. All together 83% | Only for rooms with walls |
-| Right area, or less than 1 m from it | 89% | Close to 90% |
-| Position on the map | Typically 1.4 m off, 90% within 3.9 m | |
-| Alert within 5 seconds | Rooms with walls: typically 6 s, 90% within 21 s. Open areas: typically 24 s, and most short visits are missed | Nearly, for rooms with walls |
-| Under 1 false alarm per person per week | About 10 at the normal setting, about 2 at careful (48-hour week) | No |
+| Right area 95% of the time | Rooms with walls: kitchen and outdoor seating 98 to 99%, the small restrooms 72%. Open areas (bar, host desk, dining area) 83 to 86%. All together 88%, give or take 2 | Only for rooms with walls |
+| Right area, or less than 1 m from it | 93% | Above 90% |
+| Position on the map | Typically 1.1 m off, 90% within 3.2 m | |
+| Alert within 5 seconds | Rooms with walls: typically 8 s, 90% within 22 s, or 4 s at the quick setting. Open areas: typically 24 s, 90% within 47 s, and short visits are often missed | Nearly, for rooms with walls |
+| Under 1 false alarm per person per week | About 8 at the normal setting (8 in 47 staff-hours; a week is 48). At careful none in 22 staff-hours, too few to promise 1 a week | No |
 | Badge battery of a year | 1.5 to 2 years by the datasheet | To be seen |
 
-- **Why not 95% everywhere:** nearly all mistakes happen within 2 m of a border. More than 2 m away from one, the area is right about 96% of the time. No Bluetooth signal shows on which side of an open bar counter somebody stands.
-- **Teaching matters:** without taught spots the right area drops from 83% to about 76%, and bar and host desk to about 55%.
+- **Why not 95% everywhere:** most mistakes are made next to an open border, such as host desk and dining area. No Bluetooth signal shows on which side of an open bar counter somebody stands.
+- **Teaching matters:** without taught spots the right area drops from 88% to about 82%, and the bar to about 62%. Self-training wins back a good part of that.
+- **Which way somebody faces** is now part of the calculation, because a badge on the chest is much weaker from behind. That alone brought about 4 points in the resort and 9 in the lab.
 - **The system follows badges, not people.** It cannot see a badge that was left in a locker or lent to somebody else.
 - **Treat an alert as a reason to look, not as proof.** For discipline, use only visits that somebody confirmed.
 
 ### Quick, normal or careful
 
-Rooms with walls, false alarms per 100 staff-hours, and how real visits of 25 seconds or more were noticed:
+The same simulated shifts at each setting. "Missed" are visits of 25 seconds or more that brought no alert.
 
-| Setting | False alarms | Alert after, typically (90%) | Visits missed |
-|---|---|---|---|
-| Quick | 31 | 4 s (9 s) | 1 of 89 |
-| Normal | 12 | 6 s (19 s) | 4 of 89 |
-| Careful | 3 | 12 s (41 s) | 27 of 89 |
+| Setting | | False alarms | Real visits with an alert | Alert after, typically (90%) | Missed |
+|---|---|---|---|---|---|
+| Quick | Walls | 2 | 73 | 4 s (12 s) | 1 |
+| Normal | Walls | 2 | 69 | 9 s (17 s) | 4 |
+| Careful | Walls | 0 | 66 | 12 s (29 s) | 7 |
+| Quick | Open edges | 12 | 88 | 18 s (45 s) | 23 |
+| Normal | Open edges | 2 | 61 | 23 s (53 s) | 50 |
+| Careful | Open edges | 0 | 45 | 31 s (57 s) | 66 |
 
-False alarms are from 90 staff-hours of people who follow the rules. Another 52 staff-hours gave 29 at normal and 4 at careful, so chance plays a large part. In 16 of the 17 false alarms that were looked at one by one, the person really stood 1 to 4 m from the area, most often next to the kitchen hatch. In open areas about 7 of 10 visits of 25 seconds or more are missed at normal, because no wall tells the sides apart.
+False alarms are from 22 staff-hours of people who follow the rules, so chance plays a large part. The limits were chosen on other simulated shifts than these.
 
 ### Movement history
 
-Of the stays that were written down in the simulation, these were real: 94% of those that lasted a minute or more, 60% of the shorter ones, and 32% of those under 20 seconds that came straight back. So the page folds in the last kind and marks the short ones as uncertain. "Show everything" brings them back.
+Of the stays that were written down in the simulation, these were real: 94% of those that lasted a minute or more, 54% of the shorter ones, and 32% of those under 20 seconds that came straight back. So the page folds in the last kind and marks the short ones as uncertain. "Show everything" brings them back.
+
+## The lab
+
+A room of 22 x 7 m with one gateway. The **Guide** page there shows with a moving picture how it works, lets you try other layouts, and lists what is still to do.
+
+### How it works
+
+1. **Anchors call.** Every L04 on the wall sends out its own number, again and again. It hears nothing.
+2. **The badge listens,** and notes how strongly it hears each anchor.
+3. **The badge reports** that list by LoRaWAN, about every 10 seconds.
+4. **The one gateway passes it on** to the network server on the PC, which sends it to this program.
+5. **The program works out the place** and checks the rules, as in the resort.
+
+One gateway is enough because it takes no part in finding the place. The anchors do that.
+
+### What you need
+
+| Item | How many | Note |
+|---|---|---|
+| MOKO L04 anchor | 8 | Own battery, no cable |
+| Badge that listens to Bluetooth and sends by LoRaWAN, such as MOKO LW004, LW006 or LW008 | One per person | **The M4 badges do not work here.** They only call, like the anchors, so neither would hear the other |
+| LoRaWAN gateway for the IN865 band | 1 | The MOKO gateways of the resort are Bluetooth gateways and cannot do this |
+| LoRaWAN network server, for example [ChirpStack](https://github.com/chirpstack/chirpstack-docker) | 1 | Can run on the same PC, in Docker |
+
+### Setting it up
+
+1. **Number the anchors** in MOKO's phone app: iBeacon, major 1, minor 1 to 8. Write the number on each.
+2. **Stick them on the two long walls,** all about 3 m high, one wall and the other in turn. The Guide's tape measure list says where: every 5.5 m on each wall, the first at 1.38 m on one and at 4.13 m on the other. For other sizes: Floor plan, Anchors, "Spread evenly".
+3. **Open http://localhost:8080/lab/** on the PC and create the lab's own administrator account.
+4. **Enter the numbers** (Floor plan, Anchors) as `1-1`, `1-2` and so on.
+5. **Register the gateway and the badges** in the network server, with the decoder of their maker. Set the badges to report every 10 seconds, or enter another time in Settings.
+6. **Add an HTTP integration** there, format JSON, with the address from the lab's Devices page. The program also understands The Things Stack, plain JSON, and the undecoded location message of the LW008.
+   - **ChirpStack in Docker on this PC:** in its `docker-compose.yml` change `"8080:8080"` to `"8081:8080"`, because this program already uses port 8080, and `eu868` to `in865`. Its page is then at http://localhost:8081. In the address of the integration write `host.docker.internal` instead of `localhost`.
+7. **Add people** with their badge number (DevEUI) and the date of their written notice.
+8. **Do the walk test** (Floor plan, Accuracy). Teach only areas that come out below about 80%: in the simulated lab, teaching everything brought nothing (2 points less, give or take 5). Meanwhile the lab trains itself.
+
+The four areas in the lab are examples. Change them on the Floor plan page.
+
+### What to expect
+
+**Simulated, not measured.** No real anchor or listening badge has been connected yet. The model is that of the resort, with one report every 10 seconds.
+
+| | In the simulation |
+|---|---|
+| Position on the map | Typically 1.8 to 1.9 m off, 90% within 5 to 6.5 m |
+| Right area | 69 to 78% of the time, the lower figure for people who keep changing place. The four example areas have no walls between them |
+| Alert | Typically 27 s after entering, 90% within 70 s. 345 forbidden visits brought one, 163 others of 30 seconds or more did not |
+| 6, 8 or 10 anchors | Eight did better than six (69% against 58%, each give or take 5) and about as well as ten (72%) |
+| Anchors in turn, or face to face | No clear difference |
+| False alarms | For a visitor working right beside two areas they may not enter, one in 2 hours at the normal setting (33 in 68 hours), one in 10 hours at careful (7 in 68). Alerts in a room without walls are a hint, not more |
+
+How often a badge reports matters even more than the number of anchors (people who change place every 30 to 90 seconds, 8 anchors):
+
+| Report every | Right area | Typically off | Alert, typically |
+|---|---|---|---|
+| 5 s | 70% (±5) | 2.0 m | 18 s |
+| 10 s | 69% (±4) | 1.9 m | 27 s |
+| 30 s | 53% (±5) | 2.8 m | About a minute, and most visits bring none |
+| 60 s | 38% (±5) | 4.3 m | None |
+
+- **The lab is slower and less exact than the resort,** because a badge says something only every few seconds. It cannot reach "alert within 5 seconds".
+- **More reports cost battery.** Every report uses the badge's radio, and LoRaWAN limits how much may be sent. Look at your badge's battery for a few days before you choose.
+- **An anchor that stops working** is noticed when badges keep passing within about 3.5 m of it without hearing it. One that nobody goes near is not checked.
 
 ## Sources
 
@@ -131,13 +258,14 @@ Of the stays that were written down in the simulation, these were real: 94% of t
 - **What others reached:** [Room-level study, Sensors 2021](https://mdpi.com/1424-8220/21/11/3665) (a house with 10 rooms: 98% with 6 devices, 86% with 3), [Tsanousa et al. 2021](https://mdpi.com/1424-8220/21/8/2723/htm) (four rooms with a gateway each: 96%), [Faragher and Harle 2015](https://www.cl.cam.ac.uk/~rkh23/site/publication/pub42) (one device per 30 m²: under 2.6 m off, 95% of the time). All of them are rooms with walls or plain distances, not open areas side by side.
 - **Placing gateways:** [Juniper Mist deployment guide](https://juniper.net/documentation/us/en/software/mist/product-updates/uploads/Mist-Location-Deployment-Guide.pdf), [Cisco Meraki guidelines](https://documentation.meraki.com/MR/Monitoring_and_Reporting/Real-Time_Location_Services_(RTLS)).
 - **PoE limits:** [IONOS on 802.3af](https://www.ionos.com/digitalguide/server/know-how/ieee-8023af/), [Netgear](https://kb.netgear.com/209/What-is-PoE-Power-over-Ethernet).
-- **Hardware:** [MKGW1-BW Pro](https://www.mokosmart.com/mokosmart-mkgw1-gateway-iot-cloud-platform/), [M4 Lite](https://docs.mokosmart.com/wp-content/uploads/2025/02/M4-Lite-Product-Brief_V2.0.pdf).
+- **Hardware:** [MKGW1-BW Pro](https://www.mokosmart.com/mokosmart-mkgw1-gateway-iot-cloud-platform/), [M4 Lite](https://docs.mokosmart.com/wp-content/uploads/2025/02/M4-Lite-Product-Brief_V2.0.pdf), [L04 anchor](https://store.mokosmart.com/product/l04-ble-navigation-anchor/), [LW006 badge](https://fcc.report/FCC-ID/2AO94-LW006/7064164.pdf), [LW004-PB](https://www.monolitic.com/wp-content/uploads/2024/05/DS-Lorawan-Panic-Button-V3.0.pdf).
 
 ## Privacy
 
 - Staff are tracked only during their shift, and only after written notice is recorded.
 - Private areas (restrooms by default) are never shown or stored.
 - Unknown Bluetooth devices, such as guests' phones, are dropped at once.
+- Self-training keeps only averages of signals: no names, no routes, and nothing from private areas.
 - Location history is deleted after 30 days and violations after 180 days. Both can be changed in Settings.
 - Removing a staff member deletes their location history. Changes are logged, and so is who looked at reports and movement history.
 
@@ -145,6 +273,6 @@ Have a lawyer check the staff notice and the time limits against the DPDP Act 20
 
 ## Backup
 
-`python run.py --backup D:\Backup` puts a copy of the database and floor plans in a new dated folder. Use this instead of copying the `data` folder by hand, which can give a damaged copy while the tracker is running. It holds personal data, so protect it.
+`python run.py --backup D:\Backup` puts a copy of the databases and floor plans, of the resort and of the lab, in a new dated folder. Use this instead of copying the `data` folder by hand, which can give a damaged copy while the tracker is running. It holds personal data, so protect it.
 
-To restore: stop the tracker (`python run.py --autostart off`, or close its window), delete the files in `data` that start with `tracker.db`, and copy the backup's files there.
+To restore: stop the tracker (`python run.py --autostart off`, or close its window), delete the files in `data` and in `data\lab` that start with `tracker.db`, and copy the backup's files to the same places.

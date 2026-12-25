@@ -1,10 +1,14 @@
-"""Turns gateway messages into (badge, rssi, battery_mV).
+"""Turns gateway messages into (badge, rssi, battery_mV), and the messages of badges that listen into what they heard.
 
 MOKO's public MKGW1 document says scans are uploaded as JSON over MQTT or HTTP but does not list
 the field names, so this accepts the common spellings anywhere in the message instead of
 assuming one layout. Messages it cannot read are shown on the Devices page.
 """
+import base64
+import binascii
+import json
 import re
+from collections import namedtuple
 
 MAC_KEYS = {"mac", "blemac", "blemacaddr", "bleaddr", "macaddress", "macaddr", "devicemac", "advmac",
             "addr", "address", "beaconmac", "tagmac"}
@@ -19,12 +23,27 @@ def norm_mac(v):
     return s if re.fullmatch(r"[0-9a-f]{12}", s) else None
 
 
+# What may be, or may hide, a device address. In this order: a time of day (stays readable), twelve hex digits in one piece or
+# in pairs, and any other run of twelve or more hex digits however it is divided, because norm_mac() accepts those too.
+_ADDRESS = re.compile(r"""(?ix) (?P<time> (?<!\d) (?:19|20)\d\d-\d\d-\d\d [T\s] \d\d:\d\d (?::\d\d (?:\.\d+)?)? (?![0-9a-f]) )
+    | (?<![0-9a-f]) (?: [0-9a-f]{12} | [0-9a-f]{2} ([:-]) [0-9a-f]{2} (?:\2 [0-9a-f]{2}){4} ) (?![0-9a-f])
+    | (?<![0-9a-f]) [0-9a-f] (?: [\s:.\-]* [0-9a-f] ){11,}""")
+
+
 def masked(raw, known):
     """The text of a message for the technician, without the addresses of devices that are not ours (guests' phones)."""
-    text = raw[:4000].decode("utf-8", "replace")
-    text = re.sub(r"(?i)\b[0-9a-f]{2}(?:([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}|[0-9a-f]{10})\b",
-                  lambda m: m[0] if norm_mac(m[0]) in known else "(other device)", text)
-    return re.sub(r"(?i)\b[0-9a-f]{13,}\b", lambda m: m[0][:4] + "...", text)[:1500]      # raw adverts can hold addresses too
+    try:                                    # as parse() sees it: no escapes, no unusual encoding
+        text = json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        text = raw.decode("utf-8", "replace").replace("\0", "")
+    if len(text) > 4000:
+        text = re.sub(r"[0-9a-fA-F\s:.\-]+$", "", text[:4000])     # half an address at the cut would not be recognised
+
+    def hide(m):
+        if m["time"] or norm_mac(m[0]) in known:
+            return m[0]
+        return "(other device)" if norm_mac(m[0]) else m[0][:4] + "..."     # longer: raw adverts, which can hold addresses
+    return _ADDRESS.sub(hide, text)[:1500]
 
 
 def _key(k):
@@ -36,6 +55,12 @@ def _tlm_battery(raw):
     s = re.sub(r"[^0-9a-f]", "", raw.lower())
     m = re.search(r"16aafe2000([0-9a-f]{4})", s)
     return int(m.group(1), 16) or None if m else None
+
+
+def _dbm(v):
+    """-61, "-61" or "-61dBm" as a number, else None."""
+    m = re.fullmatch(r"\s*(-?\d{1,3}(?:\.\d+)?)\s*(?:dbm)?\s*", str(v), re.I)
+    return float(m[1]) if m else None
 
 
 def _millivolts(v):
@@ -66,10 +91,7 @@ def parse(message):
             elif kk in MAC_KEYS:
                 mac = mac or norm_mac(v)
             elif kk in RSSI_KEYS:
-                try:
-                    rssi = float(v)
-                except (TypeError, ValueError):
-                    pass
+                rssi = _dbm(v)
             elif kk in BATT_KEYS:
                 batt = batt or _millivolts(v)
             elif kk in RAW_KEYS and isinstance(v, str):
@@ -77,3 +99,131 @@ def parse(message):
         if mac and rssi is not None and -127 <= rssi < 0:
             out.append((mac, rssi, batt))
     return out
+
+
+GATEWAY_KEYS = ("gatewaymac", "gwmac", "gatewayaddr", "gwaddr", "gatewayid", "gwid", "gateway", "gw")
+ABOUT_IT = {"deviceinfo", "gatewayinfo", "gwinfo", "device", "gateway", "gw"}      # where a gateway tells about itself
+
+
+def sender(message):
+    """The address of the gateway, if the message itself says which one sent it. Needed where all gateways send to one address
+    or topic. An address next to a signal strength is that of a badge and never counts."""
+    level = [message]
+    for _ in range(4):                  # from the outside in
+        below = []
+        for node in level[:50]:
+            if isinstance(node, list):
+                below.extend(node[:50])
+                continue
+            if not isinstance(node, dict):
+                continue
+            keys = {_key(k): v for k, v in node.items()}
+            if keys.keys() & RSSI_KEYS:
+                continue
+            for k in GATEWAY_KEYS:
+                if not isinstance(keys.get(k), (dict, list)) and (mac := norm_mac(keys.get(k, ""))):
+                    return mac
+            for k in ABOUT_IT & keys.keys():
+                if isinstance(keys[k], dict) and (mac := next((m for q, v in keys[k].items() if _key(q) in MAC_KEYS | {"deviceid", "id"} and (m := norm_mac(v))), None)):
+                    return mac
+            if any(isinstance(v, (dict, list)) for v in node.values()) and (mac := next((m for k in MAC_KEYS if (m := norm_mac(keys.get(k, "")))), None)):
+                return mac              # its own address, and beside it the list of what it heard
+            below.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        level = below
+    return None
+
+
+# ---------- badges that listen (the lab, see anchors.py) ----------
+Report = namedtuple("Report", "badge heard battery")        # heard: [((address of an anchor, another name of it...), rssi)]
+BADGE_KEYS = ("deveui", "badge", "badgeid", "tagid", "trackerid", "deviceid", "device")     # the first one found counts
+RADIO = {"rxinfo", "rxmetadata", "txinfo", "gatewayids", "correlationids", "networkids", "versionids"}     # about the LoRaWAN radio, not about anchors
+
+
+def device_id(v):
+    """The number of a badge that listens: a LoRaWAN DevEUI (16 digits), a Bluetooth address (12), or a short name (a phone)."""
+    s = str(v).strip().lower()
+    digits = re.sub(r"[:\-\s]", "", s)
+    if re.fullmatch(r"[0-9a-f]{12}|[0-9a-f]{16}", digits):
+        return digits
+    return s if re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,39}", s) else None
+
+
+def anchor_id(v):
+    """The address of an anchor: 12 digits, or the major and minor number of its iBeacon, like 1-5."""
+    numbers = re.fullmatch(r"\s*(\d{1,5})\s*[-/:, ]\s*(\d{1,5})\s*", str(v))
+    return norm_mac(v) or (f"{int(numbers[1])}-{int(numbers[2])}" if numbers else None)
+
+
+def reports(message, sender=""):
+    """[Report] from the message of a network server (ChirpStack, The Things Stack), or of an app that posts plain JSON:
+    {"badge": "phone-1", "anchors": [{"major": 1, "minor": 5, "rssi": -70}, {"mac": "...", "rssi": -81}]}.
+    `sender`: whose message it is if it does not say so itself. A report can be empty: the badge works, but heard no anchor."""
+    out = []
+    for m in message if isinstance(message, list) else [message]:
+        if not isinstance(m, dict):
+            continue
+        heard, names, battery, stack = [], {}, None, [m]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(reversed(node))
+                continue
+            if not isinstance(node, dict):
+                continue
+            mac = rssi = major = minor = None
+            for k, v in node.items():
+                kk = _key(k)
+                if isinstance(v, (dict, list)):
+                    if kk not in RADIO:
+                        stack.append(v)
+                elif kk in BADGE_KEYS:
+                    names.setdefault(kk, device_id(v))
+                elif kk in RSSI_KEYS:
+                    rssi = _dbm(v)
+                elif kk in MAC_KEYS:
+                    mac = mac or norm_mac(v)
+                elif kk in BATT_KEYS:
+                    battery = battery or _millivolts(v)
+                elif kk.endswith("major"):
+                    major = v
+                elif kk.endswith("minor"):
+                    minor = v
+            both = anchor_id(f"{major}-{minor}")
+            if rssi is not None and -127 <= rssi < 0 and (both or mac):
+                heard.append((tuple(a for a in (both, mac) if a), rssi))
+        badge = next((names[k] for k in BADGE_KEYS if names.get(k)), None) or device_id(sender)
+        if badge:
+            out.append(Report(badge, heard or _undecoded(m), battery))
+    return out
+
+
+def radio(message):
+    """[(number of a LoRaWAN gateway, how well it heard the badge)]: through which gateways this message came."""
+    out = {}
+    for m in message if isinstance(message, list) else [message]:
+        if not isinstance(m, dict):
+            continue
+        up = m.get("uplink_message")
+        heard = m.get("rxInfo") or isinstance(up, dict) and up.get("rx_metadata")
+        for r in heard if isinstance(heard, list) else []:
+            if isinstance(r, dict):
+                ids = r.get("gateway_ids") if isinstance(r.get("gateway_ids"), dict) else {}
+                g = device_id(r.get("gatewayId") or r.get("gatewayID") or ids.get("eui") or ids.get("gateway_id") or "")
+                if g:
+                    out[g] = _dbm(r.get("rssi"))
+    return list(out.items())[:10]
+
+
+def _undecoded(m):
+    """The anchors in the undecoded message of a MOKO LW008 tracker, so that it also works without a decoder in the network
+    server. Its specification calls this "Bluetooth Location Fixed Data": 3 bytes header, 2 bytes age in seconds, 02 for
+    Bluetooth, the length, and then 6 bytes address and 1 byte signal for every anchor."""
+    up = m.get("uplink_message")
+    raw = m.get("data") or isinstance(up, dict) and up.get("frm_payload")
+    try:
+        b = base64.b64decode(raw, validate=True) if isinstance(raw, str) else b""
+    except (ValueError, binascii.Error):
+        return []
+    if len(b) < 14 or b[5] != 2 or b[6] != len(b) - 7 or b[6] % 7 or b[3] * 256 + b[4] > 120:
+        return []
+    return [((b[i:i + 6].hex(), b[i:i + 6][::-1].hex()), b[i + 6] - 256.0) for i in range(7, len(b), 7) if b[i + 6] > 128]

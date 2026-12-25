@@ -143,7 +143,7 @@ CASES = {  # follow the rules, taught, seconds between signals of a still badge,
 
 if __name__ == "__main__":
     picked = [a for a in sys.argv[1:] if not a.isdigit()]       # (for development: only the cases starting with these words)
-    seeds = [int(a) for a in sys.argv[1:] if a.isdigit()] or range(51, 57)
+    seeds = [int(a) for a in sys.argv[1:] if a.isdigit()] or range(51, 63)
     with ProcessPoolExecutor(max(1, (os.cpu_count() or 2) - 1)) as ex:
         jobs = {name: [ex.submit(walk, (*case, s)) for s in seeds] for name, case in CASES.items()
                 if not picked or name in picked}

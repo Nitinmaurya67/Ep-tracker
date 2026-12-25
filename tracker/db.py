@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS zones(
   private INTEGER NOT NULL DEFAULT 0,      -- never record who is here
   open INTEGER NOT NULL DEFAULT 0,         -- 1: no wall between it and the areas around it
   alert TEXT NOT NULL DEFAULT 'normal');   -- how sure to be before an alert: quick, normal or careful
--- A gateway is a place on the plan. Its hardware (MAC) can come later or be replaced without losing what was taught.
+-- A gateway is a place on the plan (in the lab: an anchor; its one gateway is a piece of equipment). Its hardware (MAC) can come later or be replaced without losing what was taught.
 CREATE TABLE IF NOT EXISTS gateways(
   id TEXT PRIMARY KEY, name TEXT NOT NULL,
   plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE, x REAL NOT NULL, y REAL NOT NULL,
@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS gateways(
 -- What the gateways are plugged into, and the lines in between.
 CREATE TABLE IF NOT EXISTS equipment(
   id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK(kind IN ('switch','power','pc')), name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL);
+  kind TEXT NOT NULL CHECK(kind IN ('switch','power','pc','gateway')), name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL,
+  address TEXT);                           -- the lab: number (EUI) of the one LoRaWAN gateway
 CREATE TABLE IF NOT EXISTS cables(
   id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('poe','power')), name TEXT NOT NULL DEFAULT '',
@@ -56,6 +57,8 @@ CREATE TABLE IF NOT EXISTS staff(
 CREATE TABLE IF NOT EXISTS spots(
   id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
   x REAL NOT NULL, y REAL NOT NULL, ts REAL NOT NULL, vec TEXT NOT NULL);
+-- What learn.py found out from everyday signals: averages per gateway and part of the plan, and how the last rounds went.
+CREATE TABLE IF NOT EXISTS learned(plan_id INTEGER PRIMARY KEY REFERENCES plans(id) ON DELETE CASCADE, data TEXT NOT NULL);
 -- Tape measure: signal of one badge at a known distance from one gateway.
 CREATE TABLE IF NOT EXISTS distances(
   id INTEGER PRIMARY KEY, gateway_id TEXT NOT NULL REFERENCES gateways(id) ON DELETE CASCADE,
@@ -84,6 +87,8 @@ CREATE TABLE IF NOT EXISTS health(
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL,
   ref TEXT NOT NULL,                       -- gateway, staff number or, for "tracking off", how many people were on duty
   label TEXT NOT NULL, started REAL NOT NULL, ended REAL);
+-- Gateways that may send over MQTT, see mqtt.py. who: a digest of user name and password, or of the name if it has none.
+CREATE TABLE IF NOT EXISTS senders(who TEXT PRIMARY KEY, name TEXT NOT NULL, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts REAL NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
 """
 
@@ -94,6 +99,9 @@ DEFAULTS = {
     "gateway_offline_s": 60,
     "badge_missing_s": 300,
     "badge_height": 1.2,
+    "learn": True,              # get better by itself, see learn.py
+    "report_every_s": 10,       # the lab: seconds between two reports of a badge
+    "anchor_power": 0,          # the lab: how strong the anchors send, in dBm
     "phone_alert_url": "",
     "phone_alert_names": False,
 }
@@ -123,7 +131,7 @@ class DB:
                            "gateways": {"mac": "TEXT", "height": "REAL NOT NULL DEFAULT 2.8", "at_1m": "REAL", "loss": "REAL",
                                         "moved": "REAL NOT NULL DEFAULT 0"},
                            "zones": {"open": "INTEGER NOT NULL DEFAULT 0", "alert": "TEXT NOT NULL DEFAULT 'normal'"},
-                           "staff": {"kind": "TEXT NOT NULL DEFAULT 'person'"}}.items():
+                           "staff": {"kind": "TEXT NOT NULL DEFAULT 'person'"}, "equipment": {"address": "TEXT"}}.items():
             have = columns(table)
             for name, kind in add.items():
                 if have and name not in have:

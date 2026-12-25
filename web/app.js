@@ -1,4 +1,4 @@
-import { S, put, h, api, reload, guard, field, toast, store } from "./util.js";
+import { S, AT, put, h, api, reload, guard, field, toast, store } from "./util.js";
 import { chime } from "./sound.js";
 import * as live from "./live.js";
 import * as plan from "./plan.js";
@@ -8,14 +8,16 @@ import * as history from "./history.js";
 import * as devices from "./devices.js";
 import * as calibrate from "./calibrate.js";
 import * as settings from "./settings.js";
+import * as guide from "./guide.js";
 
 const VIEWS = { live: ["Live", live], plan: ["Floor plan", plan], staff: ["Staff", staff], reports: ["Reports", reports],
-  devices: ["Devices", devices], settings: ["Settings", settings], history: ["Movement history", history, "reports"], distance: ["Signal and distance", calibrate, "devices"] };    // third: its tab
+  devices: ["Devices", devices], guide: ["Guide", guide, , "lab"], settings: ["Settings", settings], history: ["Movement history", history, "reports"], distance: ["Signal and distance", calibrate, "devices"] };    // third: its tab, fourth: only there
 const $ = id => document.getElementById(id);
+const here = v => !v[3] || S.me.anchors;
 let view, title, lastLive = 0, known = null, turn = 0;
 
 async function show() {
-  const [key, query] = location.hash.slice(1).split("?"), name = VIEWS[key] ? key : "live", mine = ++turn;
+  const [key, query] = location.hash.slice(1).split("?"), name = VIEWS[key] && here(VIEWS[key]) ? key : "live", mine = ++turn;
   view?.leave?.();
   view = VIEWS[name][1];
   for (const a of $("nav").children) a.toggleAttribute("aria-current", a.hash === "#" + (VIEWS[name][2] || name));
@@ -56,8 +58,8 @@ function banner() {
   document.body.classList.toggle("stopped", stopped);
   b.className = stopped ? "stop" : "";
   b.textContent = stopped ? "Live view stopped. What you see may be out of date. Reconnecting…"
-    : S.live?.phone_error || (S.live?.mqtt && S.live.mqtt !== "connected" ? S.live.mqtt : "")
-    || (S.me.demo ? "Demo: the staff and their movements are invented." : "");
+    : S.live?.phone_error || (S.live?.mqtt && !S.live.mqtt.ok ? S.live.mqtt.text : "")
+    || (S.me.demo ? S.me.anchors ? "Demo: the people, their movements and the signals are invented." : "Demo: the staff and their movements are invented." : "");
   b.hidden = !b.textContent;
 }
 
@@ -68,25 +70,30 @@ function gate(me) {
     e.preventDefault();
     await api("POST", first ? "/api/setup" : "/api/login", { username: user.value, password: pw.value });
     location.reload();
-  }) }, h("h1", {}, first ? "Create the administrator account" : me.site_name),
+  }) }, switcher(me), h("h1", {}, first ? `Create the administrator account${me.places.length > 1 ? ` for: ${me.title}` : ""}` : me.site_name),
     me.waiting && !first ? h("p", {}, "This system is not set up yet. Open it on the server computer to create the first account.") : [
       field("Username", user), field("Password", pw, first && "At least 10 characters."),
       h("button", { className: "main" }, first ? "Create account" : "Sign in")]));
 }
+
+// Two environments in one program: each has its own plan, people, accounts and history. This only goes from one to the other.
+const switcher = me => me.places.length > 1 && h("nav", { className: "places", ariaLabel: "Environment" }, me.places.map(p =>
+  h("a", { href: `${p.at}/`, "aria-current": p.at === AT ? "true" : null }, p.title)));
 
 async function start() {
   S.me = await api("GET", "/api/me");
   if (!S.me.user) return gate(S.me);
   await reload();
   $("site").textContent = S.cfg.settings.site_name;
-  $("nav").append(...Object.entries(VIEWS).filter(([, v]) => !v[2]).map(([k, [t]]) => h("a", { href: "#" + k }, t)));
+  if (S.me.places.length > 1) { $("site").after(switcher(S.me)); $("site").classList.toggle("same", S.cfg.settings.site_name === S.me.title); }
+  $("nav").append(...Object.entries(VIEWS).filter(([, v]) => !v[2] && here(v)).map(([k, [t]]) => h("a", { href: "#" + k }, t)));
   if (!S.me.demo) $("who").append(h("button", { onclick: guard(async () => { await api("POST", "/api/logout", {}); location.reload(); }) }, "Sign out"));
   $("top").hidden = false;
   addEventListener("hashchange", show);
   await show();
   lastLive = Date.now();
   const connect = () => {
-    const es = new EventSource("/api/live");
+    const es = new EventSource(AT + "/api/live");
     es.onmessage = onLive;
     es.onerror = () => { if (es.readyState === 2) setTimeout(connect, 3000); };
   };
