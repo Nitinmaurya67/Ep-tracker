@@ -1,5 +1,5 @@
 // Is everything working? Gateways, badges, this program, and what arrives from the gateways.
-import { S, put, h, api, guard, stamp, clock, when, span, mac, table, by, toast, reload, dialog } from "./util.js";
+import { S, put, h, api, guard, stamp, clock, when, span, mac, table, by, toast, reload, dialog, battery } from "./util.js";
 import { GEAR } from "./cables.js";
 import * as lab from "./devices-lab.js";
 import * as available from "./available.js";
@@ -35,7 +35,7 @@ function resort(L, live, metres, status) {
       table(["Name", "~Address", "Status", "#Signals per second", "Last heard", "~From left, top (m)", "~Height", ""], S.cfg.gateways.map(g => { const x = live(g); return [h("a", { href: `#plan?mode=gateways&gateway=${g.id}` }, g.name), mac(g.mac) || h("span", { className: "soft" }, "Not entered"),
         !g.mac ? "Planned" : x.online ? "Online" : h("span", { className: "bad" }, "Offline"), h("span", { "data-rate": g.id }), stamp(x.last) || "Never", metres(g), `${g.height} m`, h("a", { href: `#distance?gateway=${g.id}` }, "Signal test")]; }), "No gateways yet. Add them on the Floor plan page.")),
     h("section", {}, h("h2", {}, "Badges"), table(["Name", "~Address", "Status", "Last heard", "Battery"], S.cfg.staff.filter(p => p.badge).map(p => { const x = L.people.find(y => y.id === p.id) || {}; return [p.name, mac(p.badge), status(x), stamp(x.last_heard) || "Never",
-      x.battery ? h("span", { className: x.battery < 2500 ? "bad" : "" }, `${(x.battery / 1000).toFixed(2)} V`) : "Not reported"]; }), "No badges assigned yet."))];
+      battery(x.battery)]; }), "No badges assigned yet."))];
 }
 
 // ---------- for whoever connects the gateways ----------

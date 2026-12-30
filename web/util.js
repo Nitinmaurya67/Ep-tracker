@@ -103,6 +103,7 @@ export function span(sec) {
 }
 export const far = m => `${m < 19.95 ? m.toFixed(1) : Math.round(m)} m`;
 export const mac = b => !b ? b : /^[0-9a-f]{12}$/.test(b) ? b.toUpperCase().match(/../g).join(":") : /^[0-9a-f]{16}$/.test(b) ? b.toUpperCase() : b;     // the second: a DevEUI
+export const battery = v => !v ? "Not reported" : h("span", { className: v < (v <= 100 ? 20 : 2500) ? "bad" : "" }, v === 1 ? "Low" : v <= 100 ? `${v}%` : `${(v / 1000).toFixed(2)} V`);      // see parser.py
 export const minutes = spots => Math.ceil(spots * ((S.live?.spot_s ?? 10) + 10) / 60);       // to teach that many: listening, and walking to the next
 // Whose badge may be worn for teaching and testing: an item's, or that of somebody who was told in writing.
 export const wearable = () => S.cfg.staff.filter(p => p.badge && (p.kind === "item" || p.notice_date));

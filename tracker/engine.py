@@ -22,7 +22,7 @@ OPEN = {"quick": (0.80, 0.70, 6), "normal": (0.90, 0.80, 10), "careful": (0.95, 
 USUAL = {"allow": 1, "limit": 0.5, "deny": 0.25}    # staff mostly are where they may be, so other areas need clearer signals
 UPSTAIRS_S = 3.0      # the loudest gateway is on another plan for this long: the badge has moved there
 REOPEN_S = 30.0       # leaving and coming straight back continues the same violation
-LOW_BATTERY_MV = 2500
+LOW_BATTERY_MV, LOW_BATTERY_SHARE = 2500, 20         # a level of 100 or less is a percentage, see parser.py
 OFF_S = 30.0          # no heartbeat for this long: tracking was off (power cut, closed program, sleeping PC)
 SPOT_S = 10           # teaching: how long somebody stands on a spot
 SPOT_M2 = 5.0         # teaching: one spot for about this much floor
@@ -459,7 +459,7 @@ class Engine:
             since = max(p.last_heard or 0, p.duty_since)
             if now - since > self.conf["badge_missing_s"]:
                 bad["badge not seen", str(sid)] = s["name"], since
-            if p.battery and p.battery < LOW_BATTERY_MV:
+            if p.battery and p.battery < (LOW_BATTERY_SHARE if p.battery <= 100 else LOW_BATTERY_MV):
                 bad["low battery", str(sid)] = s["name"], now
 
     def _health(self, now):
@@ -539,11 +539,15 @@ class Engine:
             return
         here = [g for g, x in self.gateways.items() if x["plan_id"] == r["plan_id"]]
         if any(g in got for g in here):
-            vec = {g: statistics.fmean(got[g]) for g in here if g in got} | self._unheard(r, [g for g in here if g not in got], now)
+            vec = {g: statistics.fmean(got[g] + self._too_weak(r, g)) for g in here if g in got} | self._unheard(r, [g for g in here if g not in got], now)
             self.db.run("INSERT INTO spots(plan_id,x,y,ts,vec) VALUES(?,?,?,?,?)", r["plan_id"], r["x"], r["y"], now, json.dumps(vec))
         self.recorded = {"ok": any(g in got for g in here), "kind": "spot", "signals": sum(map(len, got.values())),
                          "gateways": sum(g in got for g in here)}
         self.reload()
+
+    def _too_weak(self, recording, gateway):
+        """What to count for the signals that were left out because they were too weak. Only the lab has those."""
+        return []
 
     def _unheard(self, recording, others, now):
         """What to note for the gateways that did not hear the badge on a taught spot. One that sent all the time and heard

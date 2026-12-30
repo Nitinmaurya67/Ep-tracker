@@ -131,11 +131,11 @@ const shut = () => { sel = null; P.show(); };
 const ends = remove => h("div", { className: "row" }, h("button", { className: "main" }, "Save"), h("button", { type: "button", onclick: shut }, "Close"), h("button", { type: "button", className: "danger", onclick: guard(remove) }, "Remove"));
 
 function gateway(g) {
-  const name = h("input", { value: g.name, maxLength: 60, required: true }), address = h("input", { value: mac(g.mac) || "", placeholder: S.me.anchors ? "1-5" : "A1:B2:C3:D4:E5:F6" });
+  const name = h("input", { value: g.name, maxLength: 60, required: true }), address = h("input", { value: mac(g.mac) || "", placeholder: "A1:B2:C3:D4:E5:F6" });
   const height = h("input", { type: "number", min: .2, max: 20, step: .1, value: g.height, required: true }), pos = place(g), fresh = S.live?.new_gateways || [];
   return [h("form", { onsubmit: e => { e.preventDefault(); save(sel, { ...g, name: name.value, mac: address.value, height: Number(height.value), ...pos.at }, g, word("Gateway saved")); } },
     h("h2", {}, g.name), h("p", { id: "gwstate" }, stateText(g)),
-    field("Name", name), S.me.anchors ? field("Major and minor number, or address", address, g.mac ? "" : "Set in MOKO's phone app, for example major 1, minor 5: type 1-5. Give every anchor its own minor number. Leave empty while you are still planning.")
+    field("Name", name), S.me.anchors ? field("Address (MAC), or major and minor number", address, g.mac ? "" : "MOKO's badges name an anchor by its address, like C4:9A:01:22:3B:4F. You see it in the app BeaconX Pro when you connect: the Guide shows how. Only if your badges name numbers, type 1-5 for major 1, minor 5. Leave empty while you are still planning.")
       : field("Address (MAC)", address, g.mac ? "" : "Printed on the back of the gateway. Leave empty while you are still planning."),
     fresh.length > 0 && h("div", { className: "names" }, fresh.map(m => h("button", { type: "button", onclick: () => address.value = mac(m) }, `Use ${mac(m)}`))),
     field("Height above the floor (m)", height), pos.fields,

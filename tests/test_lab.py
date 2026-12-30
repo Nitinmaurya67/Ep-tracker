@@ -12,7 +12,7 @@ import urllib.request
 from tracker import lab, parser, seed
 from tracker.anchors import SILENT_REPORTS, AnchorEngine, on_walls
 from tracker.db import DB
-from tracker.locate import AT_1M, BODY_DB, LOSS, expected
+from tracker.locate import AT_1M, BODY_DB, LOSS, SILENT, below, expected
 from tracker.server import App, serve
 
 PW, NOON = "only-for-tests-123", time.mktime((2026, 1, 5, 12, 0, 0, 0, 0, -1))
@@ -49,6 +49,32 @@ class Messages(unittest.TestCase):
         self.assertEqual(send(600, beacons), [])        # from ten minutes ago: says nothing about now
         self.assertEqual(send(3, beacons, 99), [])
         self.assertEqual(send(3, beacons[:-1]), [])
+
+    def test_what_the_decoders_of_moko_give(self):
+        """The field names of MOKO's own decoders for its badges. None of them names the major and minor number of an anchor."""
+        read = lambda **data: parser.reports({"deviceInfo": {"devEui": HARI, "deviceName": "Badge 7"}, "object": data, "rxInfo": [{"gatewayId": "00800000a0001234", "rssi": -50}]})[0]
+        two = [(("c49a01223b4f",), -71), (("c49a01223b50",), -83)]
+        lw008 = read(port=2, operation_mode="Motion mode", battery_level="Normal", battery_value="3.6", age="3s", position_type_code=2,
+                     mac_data=[{"mac": "c49a01223b4f", "rssi": "-71dBm"}, {"mac": "c49a01223b50", "rssi": "-83dBm"}])
+        self.assertEqual((lw008.badge, lw008.heard, lw008.battery), (HARI, two, 3600))
+        lw006 = read(port=8, batt_level="85%", charging_status="no charging", age="4s", device_mode="Motion Mode In Trip",
+                     mac_data=[{"rssi": "-71dBm", "mac": "c49a01223b4f", "voltage": "3012mV"}, {"rssi": "-83dBm", "mac": "c49a01223b50", "voltage": "0mV"}])
+        self.assertEqual((lw006.heard, lw006.battery), (two, 85))               # not the voltage of the anchor
+        too_few = read(battery_level="Low battery", battery_value="3.1", obj={"reasons_for_positioning_failure_code": 4, "location_failure_data": [{"mac_address": "c49a01223b4f", "rssi": "-71dBm"}]})
+        self.assertEqual((too_few.heard, too_few.battery), (two[:1], 1))        # fewer than it should wait for, but still worth something
+        self.assertEqual(read(age="600s", mac_data=[{"mac": "c49a01223b4f", "rssi": "-71dBm"}]).heard, [])
+
+    def test_undecoded_messages_of_other_badges(self):
+        a, b = "c49a01223b4f", "c49a01223b50"
+        for port, message, battery in ((8, f"5a00030150 12 b9{a}0bb8 ad{b}0bb8", 90), (9, f"5a00500004 12 b9{a}0bb8 ad{b}0bb8", 90), (8, f"5a00030150 0e b9{a} ad{b}", 90),   # LW006
+                                       (8, f"da600003 {a}b9 {b}ad", 90), (13, f"5a6005 {a}b9 {b}ad", 90),                                                                      # LW004-PB
+                                       (2, f"0319e0 0003 02 0e {a}b9 {b}ad", 3600), (4, f"0719e0 04 0e {a}b9 {b}ad", 1)):                                                       # LW008-MT
+            raw = base64.b64encode(bytes.fromhex(message)).decode()
+            for m in ({"deviceInfo": {"devEui": HARI}, "fPort": port, "data": raw}, {"end_device_ids": {"dev_eui": HARI}, "uplink_message": {"f_port": port, "frm_payload": raw}}):
+                [r] = parser.reports(m)
+                self.assertEqual(([(names[0], rssi) for names, rssi in r.heard], r.battery), ([(a, -71), (b, -83)], battery), (port, message))
+        for port, message in ((8, "5c000943240912278934443a9fcb0f"), (2, "0122000031030912278808443a9d6228"), (3, f"5a00500004{a}{b}"), (8, "0319e001"), (9, "")):     # by satellite, a sign of life, an event
+            self.assertEqual(parser.reports({"deviceInfo": {"devEui": HARI}, "fPort": port, "data": base64.b64encode(bytes.fromhex(message)).decode()})[0].heard, [], message)
 
     def test_nonsense(self):
         for m in (None, 5, "x", [], [None], {}, {"object": 7}, {"devEui": HARI, "data": 5}, {"devEui": HARI, "data": "%%%"}, {"devEui": HARI, "object": {"major": 1, "minor": 2, "rssi": 40}}):
@@ -142,7 +168,9 @@ class Finding(unittest.TestCase):
         self.stand(HARI, 8, 3.5, 3)
         self.pass_by(20)
         self.assertEqual(self.person()["status"], "here")       # one missing report means nothing
-        self.pass_by(20)
+        self.pass_by(100)
+        self.assertEqual(self.person()["status"], "here")       # a badge that lies still reports only once a minute
+        self.pass_by(40)
         p = self.person()
         self.assertEqual((p["status"], "heard" in p), ("not seen", False))
         self.assertTrue(self.eng.snapshot(self.t)["hub"]["online"])
@@ -168,6 +196,32 @@ class Finding(unittest.TestCase):
         self.stand(HARI, 8, 3.5, SILENT_REPORTS + 10, most=4)
         self.assertEqual(self.problems(), set())                # the others were cut off, not silent
         self.assertEqual(self.person()["zone_id"], self.zone["Workbenches"])
+
+    def test_left_out_means_weaker_than_the_ones_named(self):
+        self.stand(VERA, 8, 3.5)                                # hears them all, so they work
+        self.stand(HARI, 8, 3.5, 3, most=4)
+        vec, _ = self.eng.vector(HARI, self.t)
+        named = {g: v for g, v in vec.items() if v > SILENT}
+        self.assertEqual((len(named), len(vec)), (4, 8))
+        self.assertEqual({v for g, v in vec.items() if g not in named}, {below(min(named.values()))})
+
+    def test_anchor_that_fails_beside_a_badge_that_names_five(self):
+        self.db.put("gateway_offline_s", 60)
+        self.eng.reload()
+        self.stand(VERA, 6.9, .8)
+        self.stand(HARI, 6.9, .8, 5, most=5)
+        self.stand(HARI, 6.9, .8, 2 * SILENT_REPORTS, without={3}, most=5)
+        self.assertEqual({p for p in self.problems() if p[0] == "anchor not heard"}, {("anchor not heard", "anchor3")})
+
+    def test_teaching_with_a_badge_that_names_five(self):
+        self.stand(VERA, 2, 3.5)
+        self.stand(HARI, 2, 3.5, 3, most=5)
+        self.eng.record(HARI, self.t, {"kind": "spot", "plan_id": 1, "x": 2 / 22, "y": .5}, 60)
+        self.stand(HARI, 2, 3.5, 6, most=5)
+        [spot] = self.eng.spots
+        self.assertEqual(len(spot["vec"]), 8)
+        self.assertLess(spot["vec"]["anchor8"], SILENT)         # at the other end of the room, never named
+        self.assertGreater(spot["vec"]["anchor1"], SILENT)
 
     def test_nothing_is_shown_from_a_private_area(self):
         self.db.run("UPDATE zones SET private=1 WHERE name='Store'")
@@ -297,7 +351,7 @@ class TwoEnvironments(unittest.TestCase):
     def test_settings(self):
         self.sign_in()
         s = self.ok("GET", "/api/config")["settings"]
-        self.assertEqual((s["report_every_s"], s["anchor_power"]), (10, 0))
+        self.assertEqual((s["report_every_s"], s["report_still_s"], s["anchor_power"]), (10, 60, 0))
         self.ok("PUT", "/api/settings", s | {"report_every_s": 30, "anchor_power": -8})
         self.assertEqual((self.lab.engine.every, self.lab.engine.radio()["at_1m"]), (30, AT_1M - 8))
         self.no("PUT", "/api/settings", s | {"report_every_s": 0}, "report every")

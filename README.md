@@ -12,7 +12,7 @@ One program, two separate environments. Switch between them at the top left:
 | On the walls | MOKO gateways that listen | MOKO L04 anchors that only call |
 | Badges | Only call (MOKO M4) | Listen, and report by LoRaWAN |
 | Gateways | Six or more | One |
-| Map updates | Every second | Every 10 seconds or so |
+| Map updates | Every second | Every 10 seconds while a badge moves, every minute while it lies still |
 
 Each has its own database, accounts, people, plan, reports and message address. Nothing done in one can change the other.
 The sections up to "Movement history" are about the resort. The lab has its own section below.
@@ -25,7 +25,7 @@ The sections up to "Movement history" are about the resort. The lab has its own 
 | `python run.py --backup D:\Backup` | Copies the data, also while the system is running |
 | `python -m unittest` | Automated tests |
 | `python -m tests.evaluate` | Simulated accuracy, alert speed and false alarms of the resort (about five minutes) |
-| `python -m tests.evaluate_lab` | The same for the lab (about two minutes). Options: `anchors=8 pairs=0 every=10 seeds=12` |
+| `python -m tests.evaluate_lab` | The same for the lab (about two minutes). Options: `anchors=8 pairs=0 every=10 still=60 first=0 seeds=12` |
 
 ## Hardware
 
@@ -44,10 +44,15 @@ The sections up to "Movement history" are about the resort. The lab has its own 
 
 1. **Start the program** with `python run.py`, then open http://localhost:8080 on that PC and create the administrator account. This first step only works on the server PC itself. Allow Python through Windows Firewall for private networks.
 2. **Configure each gateway** in its own web page (see its manual). Change its default password. Then set:
-   - upload by **HTTP**, format **JSON**, upload interval **1 second**
+   - "Server Access": upload by **HTTP**, format **JSON**, upload interval **1 second**
+   - "Bluetooth Scanning": switch on **Raw ADV Data** and all items of the message. The battery level of a badge is in there
    - address: copy it from the **Devices** page and end it with that gateway's MAC address
    - filter: only your badges, by MAC address or name, so guests' phones are never uploaded. If a working gateway then counts as offline whenever no badge is near it, remove the filter: silent gateways make locating less exact, and this program drops guests' phones anyway
-3. **Configure each M4 tag** in MOKO's app: legacy 1M advertising (not long range), 0 dBm, every **500 ms while moving** and every **2 s while still**. Turn on the Eddystone-TLM frame so battery level is reported. Check that the **motion trigger is on**: the M4 Pro datasheet lists it as off by default.
+3. **Configure each M4 tag** in MOKO's app **BeaconX Pro**, option "MK Sensor" (their app manual V1.4 covers the M4, M4 Sensor and M4 Pro). Connect with the factory password printed there, then:
+   - **SLOT1:** frame type "Sensor info", Tx power 0 dBm. This program reads the battery level from it, or from an Eddystone-TLM frame, if the gateway passes on the raw message
+   - **Trigger: on** (off from the factory). Motion detection, "Device start moving", static verify period 30 s. When moving: Adv interval 5 (500 ms), total duration 0 (no end)
+   - **"Advertising before triggered": on,** Adv interval 20 (2 s) and **Low-power mode off.** MOKO's own example has it on with 3600 s of standby: a badge lying still would then be silent for an hour and be reported as not heard
+   - **SETTING:** ADV mode **Legacy** (not Long Range), ADV Channel all three, Battery ADV mode Voltage or Percentage, this program reads both. Change the password: everybody can read the factory one
    - Going by the datasheet (1.5 years at one signal a second), the battery should then last roughly 1.5 to 2 years.
 4. **Floor plan page.** Its five tabs, in this order:
    - **Measure:** drag a line along a wall you have measured with a tape, and type its length. Every distance depends on this.
@@ -62,7 +67,7 @@ The sections up to "Movement history" are about the resort. The lab has its own 
    - Run the command again if you move this folder. Problems are written to `data/server.log`.
 8. **Run a trial for 2 to 4 weeks.** Mark each alert as Violation, I allowed it, or False alarm. Reports then show your real false alarm rate.
 
-If the Devices page shows "Messages that could not be read", the gateway uses field names this program does not know. MOKO's public document does not list them, so check this with one gateway before mounting all six.
+MOKO's public document does not list the field names of the messages. This program knows those that two open projects saw from real MOKO gateways, one of them the MKGW1-BW Pro (see Sources). It has not been tried with a gateway of your own yet, so check one before mounting all six. If the Devices page shows "Messages that could not be read", its field names are different.
 
 ### Phone alerts
 
@@ -137,13 +142,13 @@ The program also gets better by itself while people work, in the resort and in t
 
 | | Resort | Lab |
 |---|---|---|
-| One round | 1,500 signals, about 5 minutes with 5 people | 450 reports, about 15 minutes with 5 people |
+| One round | 1,500 signals, about 5 minutes with 5 people | 450 reports, about 15 minutes with 5 people who change place every few minutes, longer if they sit |
 | Wait between rounds | At least 10 minutes | At least 10 minutes |
-| What one signal counts | Little, because signals a second apart are nearly the same | More, because reports are about 10 seconds apart |
-| Right area, nothing taught | 75% without, 82% with self-training (8 points more, give or take 3) | 73% without, 79% with it (6 points more, give or take 3) |
+| What one signal counts | Little, because signals a second apart are nearly the same | More, because reports are at least 10 seconds apart |
+| Right area, nothing taught | 75% without, 82% with self-training (8 points more, give or take 3) | 72% without, 79% with it (6 points more, give or take 2) |
 | Right area, everything taught | 88% without, 89% with it (no clear difference) | Not tried |
 
-The percentages are simulated, each in 9 made-up buildings or rooms, after 30 minutes of learning in the resort and 50 in the lab.
+The percentages are simulated, each in 9 made-up buildings or rooms, after 30 minutes of learning in the resort and 80 in the lab.
 
 - **It does not replace the walk test.** It only knows that it guesses signals better, not that the area is right.
 - **It saves teaching, but not all of it.** Teach at least the areas that stay weak.
@@ -197,7 +202,7 @@ A room of 22 x 7 m with one gateway. The **Guide** page there shows with a movin
 
 1. **Anchors call.** Every L04 on the wall sends out its own number, again and again. It hears nothing.
 2. **The badge listens,** and notes how strongly it hears each anchor.
-3. **The badge reports** that list by LoRaWAN, about every 10 seconds.
+3. **The badge reports** the five strongest by LoRaWAN: every 10 seconds while it moves, every minute while it lies still.
 4. **The one gateway passes it on** to the network server on the PC, which sends it to this program.
 5. **The program works out the place** and checks the rules, as in the resort.
 
@@ -208,49 +213,77 @@ One gateway is enough because it takes no part in finding the place. The anchors
 | Item | How many | Note |
 |---|---|---|
 | MOKO L04 anchor | 8 | Own battery, no cable |
-| Badge that listens to Bluetooth and sends by LoRaWAN, such as MOKO LW004, LW006 or LW008 | One per person | **The M4 badges do not work here.** They only call, like the anchors, so neither would hear the other |
+| Phone with MOKO's apps BeaconX Pro (anchors) and MKLoRa (badges), and a small magnet | 1 | The magnet switches the anchors on |
+| Badge that listens to Bluetooth and sends by LoRaWAN: **MOKO LW006** | One per person | It can be charged. **The M4 badges do not work here:** they only call, like the anchors, so neither would hear the other |
 | LoRaWAN gateway for the IN865 band | 1 | The MOKO gateways of the resort are Bluetooth gateways and cannot do this |
 | LoRaWAN network server, for example [ChirpStack](https://github.com/chirpstack/chirpstack-docker) | 1 | Can run on the same PC, in Docker |
 
+What MOKO's listening badges can and cannot do, from their app guides and decoders (see Sources):
+
+| | LW006 | LW004-PB | LW008-MT |
+|---|---|---|---|
+| Battery | Can be charged | Can be charged | **Cannot be charged.** Made for a few reports a day, so not for staff |
+| Anchors named in one report | At most 5 | At most 15 | At most 5 |
+| Shortest time between reports | 10 s in motion mode, otherwise 1 minute | 10 s in motion mode, otherwise 1 minute | 10 s in motion mode, otherwise 30 s or more |
+| What it says about an anchor | MAC address and signal | MAC address and signal | MAC address and signal |
+
+- **None of them names the major and minor number.** So this program needs the MAC address of every anchor. The number is still useful: the badge's filter goes by it, and it is the label on the anchor.
+- **A report every 5 seconds is not possible** with any of them.
+
 ### Setting it up
 
-1. **Number the anchors** in MOKO's phone app: iBeacon, major 1, minor 1 to 8. Write the number on each.
+1. **Set up the anchors** at a table, one after the other. The lab's Guide page shows every step on a drawn phone.
+   - **Switch it on:** a magnet at the Hall mark for 3 seconds. The light blinks red.
+   - **Connect:** app BeaconX Pro, option "MK Sensor", the device with the strongest signal, factory password as in the manual. Write down its MAC address.
+   - **SLOT1:** frame type **iBeacon** instead of "Sensor info", major 1, minor 1 to 8. The manual shows new devices on "Sensor info", which holds no such number at all.
+   - **Same page:** Low-power mode off, Trigger off, Adv interval 10 (one call a second), Tx power 0 dBm, the same in all anchors. Then save.
+   - **SETTING:** ADV mode Legacy, ADV Channel all three. Change the password and write it down. If it is lost, putting the battery in five times in a row brings back the factory settings, all of them.
+   - Write the number on the anchor. In the app's list its name is now N/A, because an iBeacon message holds no name. Find it by its MAC address.
 2. **Stick them on the two long walls,** all about 3 m high, one wall and the other in turn. The Guide's tape measure list says where: every 5.5 m on each wall, the first at 1.38 m on one and at 4.13 m on the other. For other sizes: Floor plan, Anchors, "Spread evenly".
 3. **Open http://localhost:8080/lab/** on the PC and create the lab's own administrator account.
-4. **Enter the numbers** (Floor plan, Anchors) as `1-1`, `1-2` and so on.
-5. **Register the gateway and the badges** in the network server, with the decoder of their maker. Set the badges to report every 10 seconds, or enter another time in Settings.
-6. **Add an HTTP integration** there, format JSON, with the address from the lab's Devices page. The program also understands The Things Stack, plain JSON, and the undecoded location message of the LW008.
+4. **Enter the MAC address of every anchor** (Floor plan, Anchors). Or hold a badge right beside one anchor after the other: Devices, "New anchors heard", then "It is Anchor 3". Only badges of other makers may name numbers: then type `1-1`, `1-2` and so on.
+5. **Register the gateway and the badges** in the network server. LW006, LW004-PB and LW008-MT need no decoder, because this program reads their messages itself. For other badges enter the decoder of their maker.
+6. **Set up the badges** with the app MKLoRa. The Guide page shows every step on a drawn phone. For the LW006:
+   - **LORA, Connection Settings:** OTAA, region IN865, ADR on.
+   - **POSITION, Bluetooth Fix:** Number of MAC 5, Bluetooth Fix Mechanism **RSSI Priority** (from the factory it names the first three it hears, not the strongest), Positioning Timeout 3 s.
+   - **Filter by Raw Data:** iBeacon on, major 1 to 1, minor 1 to 8, all other types off. Then set **Filter Relationship to Only raw data.** With "Null", as from the factory, no filter works, and phones take the five places.
+   - **GENERAL, Device Mode, Motion Mode:** Fix on start and Fix in trip on, report interval in trip 10 s. Trip end timeout 3 (30 s). Fix on end on, 255 times, every 60 s. Fix on Stationary State on, every 1 minute.
+   - **Every Pos-Strategy to BLE.** From the factory they are all on GPS.
+   - Other times are possible: enter them in Settings here too.
+7. **Add an HTTP integration** in the network server, format JSON, with the address from the lab's Devices page. The program also understands The Things Stack and plain JSON.
    - **ChirpStack in Docker on this PC:** in its `docker-compose.yml` change `"8080:8080"` to `"8081:8080"`, because this program already uses port 8080, and `eu868` to `in865`. Its page is then at http://localhost:8081. In the address of the integration write `host.docker.internal` instead of `localhost`.
-7. **Add people** with their badge number (DevEUI) and the date of their written notice.
-8. **Do the walk test** (Floor plan, Accuracy). Teach only areas that come out below about 80%: in the simulated lab, teaching everything brought nothing (2 points less, give or take 5). Meanwhile the lab trains itself.
+8. **Add people** with their badge number (DevEUI) and the date of their written notice.
+9. **Do the walk test** (Floor plan, Accuracy). Teach only areas that come out below about 80%: in the simulated lab, teaching everything made no clear difference (77% against 75%, each give or take 5). Meanwhile the lab trains itself.
 
 The four areas in the lab are examples. Change them on the Floor plan page.
 
 ### What to expect
 
-**Simulated, not measured.** No real anchor or listening badge has been connected yet. The model is that of the resort, with one report every 10 seconds.
+**Simulated, not measured.** No real anchor or listening badge has been connected yet. The model is that of the resort. The badges behave as MOKO's do: they name the five strongest anchors, every 10 seconds while they move and every minute while they lie still.
 
 | | In the simulation |
 |---|---|
-| Position on the map | Typically 1.8 to 1.9 m off, 90% within 5 to 6.5 m |
-| Right area | 69 to 78% of the time, the lower figure for people who keep changing place. The four example areas have no walls between them |
-| Alert | Typically 27 s after entering, 90% within 70 s. 345 forbidden visits brought one, 163 others of 30 seconds or more did not |
-| 6, 8 or 10 anchors | Eight did better than six (69% against 58%, each give or take 5) and about as well as ten (72%) |
+| Position on the map | Typically 1.7 to 1.9 m off, 90% within 5 to 7 m |
+| Right area | 67 to 77% of the time (give or take 5), the lower figure for people who keep changing place. The four example areas have no walls between them |
+| Alert | Typically 29 s after entering, 90% within about a minute. 70 forbidden visits brought one, 46 others of 30 seconds or more did not |
+| 6, 8 or 10 anchors | For people who keep changing place: 60%, 67% and 68%, each give or take 3 to 6. So eight is a good number |
 | Anchors in turn, or face to face | No clear difference |
-| False alarms | For a visitor working right beside two areas they may not enter, one in 2 hours at the normal setting (33 in 68 hours), one in 10 hours at careful (7 in 68). Alerts in a room without walls are a hint, not more |
+| "RSSI Priority" or "Time Priority" in the badge | 67% against 65%: no clear difference, but the program assumes that the strongest are named |
+| False alarms | For visitors who stay beside an area they may not enter: 5 in 45 hours at the normal setting, 2 in 45 hours at careful. That is about one a day for each of them, so alerts in a room without walls are a hint, not more |
 
-How often a badge reports matters even more than the number of anchors (people who change place every 30 to 90 seconds, 8 anchors):
+How often a moving badge reports matters more than the number of anchors (people who change place every 30 to 90 seconds, 8 anchors):
 
 | Report every | Right area | Typically off | Alert, typically |
 |---|---|---|---|
-| 5 s | 70% (±5) | 2.0 m | 18 s |
-| 10 s | 69% (±4) | 1.9 m | 27 s |
-| 30 s | 53% (±5) | 2.8 m | About a minute, and most visits bring none |
-| 60 s | 38% (±5) | 4.3 m | None |
+| 10 s | 67% (±4) | 1.9 m | 29 s |
+| 30 s | 51% (±5) | 3.1 m | About a minute, and most visits bring none |
+| 60 s | 38% (±4) | 4.5 m | None |
+
+Reporting only once a minute while lying still costs nothing you would notice (67% against 69% with 10 seconds all the time) and spares the battery.
 
 - **The lab is slower and less exact than the resort,** because a badge says something only every few seconds. It cannot reach "alert within 5 seconds".
-- **More reports cost battery.** Every report uses the badge's radio, and LoRaWAN limits how much may be sent. Look at your badge's battery for a few days before you choose.
-- **An anchor that stops working** is noticed when badges keep passing within about 3.5 m of it without hearing it. One that nobody goes near is not checked.
+- **More reports cost battery.** A report every 10 seconds is thousands a day, and MOKO's battery figures are for a few a day. No figure was found for an LW006 set like this. Note how long it lasts in the first days, and plan to charge it often.
+- **An anchor that stops working** is noticed when badges keep passing close by without hearing it. A badge names only five, so this takes time: with five people walking around, typically a quarter of an hour, sometimes much longer. One that nobody goes near is not checked.
 
 ## Sources
 
@@ -258,7 +291,11 @@ How often a badge reports matters even more than the number of anchors (people w
 - **What others reached:** [Room-level study, Sensors 2021](https://mdpi.com/1424-8220/21/11/3665) (a house with 10 rooms: 98% with 6 devices, 86% with 3), [Tsanousa et al. 2021](https://mdpi.com/1424-8220/21/8/2723/htm) (four rooms with a gateway each: 96%), [Faragher and Harle 2015](https://www.cl.cam.ac.uk/~rkh23/site/publication/pub42) (one device per 30 m²: under 2.6 m off, 95% of the time). All of them are rooms with walls or plain distances, not open areas side by side.
 - **Placing gateways:** [Juniper Mist deployment guide](https://juniper.net/documentation/us/en/software/mist/product-updates/uploads/Mist-Location-Deployment-Guide.pdf), [Cisco Meraki guidelines](https://documentation.meraki.com/MR/Monitoring_and_Reporting/Real-Time_Location_Services_(RTLS)).
 - **PoE limits:** [IONOS on 802.3af](https://www.ionos.com/digitalguide/server/know-how/ieee-8023af/), [Netgear](https://kb.netgear.com/209/What-is-PoE-Power-over-Ethernet).
-- **Hardware:** [MKGW1-BW Pro](https://www.mokosmart.com/mokosmart-mkgw1-gateway-iot-cloud-platform/), [M4 Lite](https://docs.mokosmart.com/wp-content/uploads/2025/02/M4-Lite-Product-Brief_V2.0.pdf), [L04 anchor](https://store.mokosmart.com/product/l04-ble-navigation-anchor/), [LW006 badge](https://fcc.report/FCC-ID/2AO94-LW006/7064164.pdf), [LW004-PB](https://www.monolitic.com/wp-content/uploads/2024/05/DS-Lorawan-Panic-Button-V3.0.pdf).
+- **Hardware:** [MKGW1-BW Pro](https://www.mokosmart.com/mokosmart-mkgw1-gateway-iot-cloud-platform/), [M4 Lite](https://docs.mokosmart.com/wp-content/uploads/2025/02/M4-Lite-Product-Brief_V2.0.pdf), [L04 anchor](https://store.mokosmart.com/product/l04-ble-navigation-anchor/), [LW006 badge](https://fcc.report/FCC-ID/2AO94-LW006/7064164.pdf), [LW004-PB](https://www.monolitic.com/wp-content/uploads/2024/05/DS-Lorawan-Panic-Button-V3.0.pdf). MOKO's "MK Sensor Series APP User Manual" V1.4 (a PDF from MOKO) for the settings of anchors and M4 badges.
+- **Listening badges:** [LW006 app guide](https://www.choovio.com/wp-content/uploads/2024/09/LW006-Smart-Badge-APP-Guide-V1.0.pdf), [LW008 app guide](https://www.choovio.com/wp-content/uploads/2024/09/LW008-MTP-APP-Guide-V1.0.pdf), [LW008-MT specification](https://www.choovio.com/wp-content/uploads/2024/09/LW008-MT-Series-Specification-V1.0-.pdf) (battery), [decoders](https://github.com/LoRaWAN-Product-Decoder/MOKOSMART-LoRaWAN-Product-Decoder) (what is in a message), source of the apps for [LW008-MT](https://github.com/MKLoRa/MKLoRa-LW008-MT-Android) and [LW004-PB](https://github.com/MKLoRa/MKLoRa-LW004-PB-Android) (what can be set).
+- **Messages of MOKO's Bluetooth gateways:** [galore-live-beacons](https://github.com/tanishkaa001/galore-live-beacons) (MKGW1-BW Pro), [barnowl-mokosmart](https://github.com/reelyactive/barnowl-mokosmart) (other models).
+- **LoRaWAN in India:** [regional parameters of the LoRa Alliance](https://lora-alliance.org/wp-content/uploads/2021/05/RP002-1.0.3-FINAL-1.pdf) (IN865). The licence-free band is 865 to 868 MHz, and equipment needs a WPC approval, says [a vendor](https://www.macnman.com/success-stories/blogs/lorawan-india-in865-wpc-rules). Ask yours for the certificate. The government's own text was not checked.
+- **DPDP Act and Rules:** [dates](https://en.wikipedia.org/wiki/Digital_Personal_Data_Protection_Rules,_2025), [use for employment](https://www.sansalegal.com/post/how-to-rely-on-the-employment-legitimate-use-under-section-7-i-of-the-dpdp-act).
 
 ## Privacy
 
@@ -269,7 +306,7 @@ How often a badge reports matters even more than the number of anchors (people w
 - Location history is deleted after 30 days and violations after 180 days. Both can be changed in Settings.
 - Removing a staff member deletes their location history. Changes are logged, and so is who looked at reports and movement history.
 
-Have a lawyer check the staff notice and the time limits against the DPDP Act 2023 and its 2025 Rules.
+Have a lawyer check the staff notice and the time limits against the DPDP Act 2023 and its 2025 Rules. Most duties start in May 2027. The Act has an exception for employment (section 7), but writers disagree whether notice is needed then, and none of them deals with tracking where staff are. So keep the written notice.
 
 ## Backup
 

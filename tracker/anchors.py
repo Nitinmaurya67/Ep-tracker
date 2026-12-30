@@ -10,7 +10,7 @@ import statistics
 from collections import defaultdict, deque
 
 from .engine import SILENT, Engine
-from .locate import AT_1M, expected
+from .locate import AT_1M, below, expected
 
 TRUST = 1.3             # reports are seconds apart, so each tells more that is new than one of many in a single second
 MISSED = 0.15           # a badge listens only for a moment, so an anchor close by can be missing from a report
@@ -18,6 +18,8 @@ JUMP = 0.02             # per second: between two reports somebody can have walk
 MOST_STEPS = 30         # seconds of walking between two reports to work out
 SILENT_REPORTS = 20     # an anchor that should be loud was missing from this many reports in a row
 LOUD_DB = -80.0         # "should be loud"
+LEFT_OUT_DB = 3.0       # an anchor that was left out of a report is on average so much weaker than the weakest one named
+LOUDER_DB = 15.0        # ... and so much louder than the weakest one named, if the badge names only the strongest ones
 # Before an alert: how sure to be, how sure to stay, and through how many reports in a row. Tried out on simulated visits:
 # "fairly sure for a while" found more of the real ones than "very sure once", with as few false alarms.
 CAUTION = {"quick": (0.75, 0.50, 2), "normal": (0.75, 0.50, 3), "careful": (0.75, 0.50, 5)}
@@ -33,7 +35,8 @@ def on_walls(n, pairs, width, depth):
 
 
 class Heard:
-    """The latest report of one badge. Has what the engine wants to know of a Badge."""
+    """The latest report of one badge. Has what the engine wants to know of a Badge.
+    cut: None, or the weakest signal named, if the badge may have heard more anchors than it can name (LW006, LW008: five)."""
     def __init__(self, now, by, cut, before):
         self.newest, self.cut = now, cut
         self.by = {g: (now, [rssi]) for g, rssi in by.items()}
@@ -65,7 +68,9 @@ class AnchorEngine(Engine):
         with self.lock:
             super().reload()
             self.every = every = self.conf["report_every_s"]
-            self.lost_s, self.recent_s, self.walking_s = 3.5 * every + 5, every + 3, every + 6
+            self.still = max(every, self.conf["report_still_s"])        # a badge that lies still reports less often
+            self.lost_s, self.recent_s, self.walking_s = max(3.5 * every, 2.5 * self.still) + 5, every + 3, every + 6
+            self.quiet_s = max(60, self.lost_s + 2 * every)             # then it is not one badge but the gateway
             self.spot_s = round(max(10, min(90, 2.4 * every)))
 
     def radio(self):
@@ -100,15 +105,16 @@ class AnchorEngine(Engine):
                 self.people[sid].battery = battery or self.people[sid].battery
             if not by or sid is None and not self._busy_with(badge):
                 return
-            # A badge names only so many anchors in one message. If this one is as long as they get, the rest may be cut off.
-            old, cut = self.heard_of.get(badge), len(heard) >= max(c.sizes) and len(by) < len(self.gateway_of)
+            # A badge names only so many anchors in one message, the strongest. If this one is as long as they get, the rest may be cut off.
+            old, cut = self.heard_of.get(badge), min(r for _, r in heard) if len(heard) >= max(c.sizes) and len(by) < len(self.gateway_of) else None
             self.heard_of[badge] = Heard(now, by, cut, old and old.newest)
             self._roll_call(sid, by, cut)
             r = self.recording
             if r and r["badge"] == badge:
-                r["cut"] = cut or r.get("cut", False)
                 for g, rssi in by.items():
                     r["got"][g].append(rssi)
+                for g in self.gateways.keys() - by.keys() if cut is not None else ():
+                    r.setdefault("left out", {}).setdefault(g, []).append(cut)
 
     def came_through(self, gateways, now):
         """Which LoRaWAN gateways passed a report on. [(number, signal)]"""
@@ -132,9 +138,9 @@ class AnchorEngine(Engine):
             if g["id"] in by:
                 self.missed[g["id"]] = 0
                 self.hits[g["id"]].append(1)
-            elif g["mac"] and not cut and p and p.at and p.plan == g["plan_id"]:
+            elif g["mac"] and p and p.at and p.plan == g["plan_id"]:
                 m = self.map(p.plan)
-                if expected(m.distance(g, *p.at[:2]), *m.formula(g)) > LOUD_DB:
+                if expected(m.distance(g, *p.at[:2]), *m.formula(g)) > (LOUD_DB if cut is None else max(LOUD_DB, cut + LOUDER_DB)):
                     self.missed[g["id"]] += 1
                     self.hits[g["id"]].append(0)
 
@@ -144,8 +150,8 @@ class AnchorEngine(Engine):
             return {}, {}
         out = {g: max(SILENT + 1, q[0]) for g, (_, q) in b.by.items()}
         for g in self.gateway_of.values():
-            if g not in out and not b.cut and g not in self.silent and now - self.gw_seen.get(g, 0) < 1800:
-                out[g] = SILENT             # it works, but this badge does not hear it
+            if g not in out and g not in self.silent and now - self.gw_seen.get(g, 0) < 1800:
+                out[g] = SILENT if b.cut is None else below(b.cut)      # it works, but this badge does not hear it, or not well enough to name it
         return out, dict.fromkeys(out, 1)
 
     # ---------- device health ----------
@@ -153,7 +159,7 @@ class AnchorEngine(Engine):
         """(is the gateway working, since when nothing came). It is quiet only when badges on duty should be reporting."""
         since = [p.duty_since for p in self.people.values() if p.duty_since is not None]
         last = max(self.hub_seen or 0, self.started or now, min(since, default=now))
-        return now - last <= max(60, 4 * self.every), last
+        return now - last <= self.quiet_s, last
 
     def hub(self):
         return next((e for e in self.equipment.values() if e["kind"] == "gateway"), None)
@@ -172,7 +178,7 @@ class AnchorEngine(Engine):
         works, since = self._tick_gateway(now)
         if not works:
             bad["gateway offline", "hub"] = (self.hub() or {"name": "The gateway"})["name"], since
-        elif not self.hub_seen or now - self.hub_seen > max(60, 4 * self.every):
+        elif not self.hub_seen or now - self.hub_seen > self.quiet_s:
             unsure.add(("gateway offline", "hub"))      # nobody is on duty, so nothing has to come
 
     def _badge_problems(self, now, bad, unsure):
@@ -194,9 +200,14 @@ class AnchorEngine(Engine):
                     f"{self.every:g} s (Settings), and that the gateway is online.")
         return None
 
+    def _too_weak(self, recording, anchor):
+        """A badge names only its strongest anchors. Without the reports that left this one out, it would seem stronger than it is."""
+        return [weakest - LEFT_OUT_DB for weakest in recording.get("left out", {}).get(anchor, ())]
+
     def _unheard(self, recording, others, now):
-        """None: the anchor was there, but the badge did not name all it heard."""
-        return {g: None if recording.get("cut") else SILENT for g in others if now - self.gw_seen.get(g, 0) < 1800}
+        """An anchor that was never named, though the badge named as many as it can, is only known to be weaker than those."""
+        out = recording.get("left out", {})
+        return {g: below(round(statistics.fmean(out[g]))) if g in out else SILENT for g in others if now - self.gw_seen.get(g, 0) < 1800}
 
     def nearby(self, now):
         with self.lock:
@@ -225,7 +236,7 @@ class AnchorEngine(Engine):
                 g["share"] = round(sum(hits) / len(hits), 2) if hits else None
             works, _ = self._tick_gateway(now)
             out["hub"] = {"online": works and self.hub_seen is not None, "last": self.hub_seen}
-            out["every"], out["spot_s"] = self.every, self.spot_s
+            out["every"], out["still"], out["spot_s"] = self.every, self.still, self.spot_s
             out["hubs"] = [{"id": g, "last": at, "rssi": r} for g, (at, r) in sorted(self.hubs.items()) if now - at < 900]
             self.strangers = {a: v for a, v in self.strangers.items() if now - v[0] < 120}
             out["new_gateways"] = [a for a, _ in sorted(self.strangers.items(), key=lambda x: -x[1][1]) if a not in self.gateway_of][:8]

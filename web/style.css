@@ -253,6 +253,34 @@ p.says { margin: 0; padding: .75rem 1.1rem; font-size: 1.12rem; min-height: 4.4r
 .todo i { font-style: normal; font-weight: 600; width: 1.7rem; height: 1.7rem; border-radius: 50%; border: 1.5px solid var(--edge); display: grid; place-items: center; font-size: .9rem; }
 .todo .done i { background: var(--lagoon-fill); border-color: var(--lagoon-fill); color: #fff; } .todo p { margin: 0; }
 
+/* giving an anchor its number, on a drawn phone */
+.handson { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2.5rem; padding: 1.5rem; align-items: start; }
+.pair { display: flex; align-items: center; gap: 1.25rem; }
+.phone { width: 15rem; height: 26rem; flex: none; border: 9px solid var(--head); border-radius: 26px; background: var(--paper); overflow: hidden; display: flex; flex-direction: column; box-shadow: inset 0 0 0 1px var(--edge); }
+.phone .top { background: #5b4bb5; color: #fff; font-weight: 600; text-align: center; padding: .7rem .5rem; min-height: 2.9rem; } .asleep .top { background: none; }
+.phone .screen { flex: 1; padding: .6rem; } .slide-in { animation: slide-in .3s ease-out; }
+@keyframes slide-in { from { transform: translateX(30%); opacity: 0; } }
+.phone .line, .phone .device { display: flex; justify-content: space-between; align-items: center; gap: .5rem; padding: .7rem .6rem; background: var(--sheet); border-bottom: 1px solid var(--line); font-size: .95rem; text-align: left; }
+.phone .line span { flex: 1; } .phone .line b { font-weight: 600; } .phone small { display: block; color: var(--soft); }
+.phone .idle { text-align: center; color: var(--soft); margin: 5rem 0 1.5rem; } .phone .idle b { display: block; font-size: 2.6rem; color: var(--ink); line-height: 1; margin-bottom: .75rem; }
+.phone .hit { display: block; position: relative; border: 0; border-radius: 4px; background: var(--marigold-wash); color: #10343a; font-weight: 600; padding: .5rem .7rem; animation: press 1.6s ease-in-out infinite; }
+.phone .hit:has(.line) { padding: 0; width: 100%; } .phone .hit .line { background: none; border: 0; }
+.phone .slide-in > .hit:not(:has(.line)) { margin: 1rem auto 0; }
+.phone .press { font-size: .8rem; color: var(--soft); }
+@keyframes press { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--marigold-wash) 45%, transparent); } }
+.anchor { width: 9rem; flex: none; } .anchor .case { fill: var(--sheet); stroke: var(--lagoon); stroke-width: 4; } .anchor text { fill: var(--ink); font-size: 24px; font-weight: 600; }
+.anchor .light { fill: var(--line); } .anchor .hall { fill: none; stroke: var(--soft); stroke-width: 2; stroke-dasharray: 3 3; } .labelled .hall { display: none; }
+.anchor.blink .light { animation: led .5s steps(1) infinite; } .anchor.twice .light { animation: led-twice 2.4s steps(1) infinite; }
+@keyframes led { 50% { fill: var(--hibiscus-fill); } } @keyframes led-twice { 10%, 30% { fill: var(--hibiscus-fill); } 20%, 40% { fill: var(--line); } }
+.magnet { transform: translate(0, 60px); opacity: 0; transition: transform .8s ease-out, opacity .3s; } .magnetic .magnet { transform: translate(0, 16px); opacity: 1; }
+.magnet .north { fill: var(--hibiscus-fill); } .magnet .south { fill: var(--edge); }
+.recipe { list-style: none; margin: 0 0 1.25rem; padding: 0; }
+.recipe button { display: flex; gap: .75rem; align-items: center; width: 100%; border: 0; background: none; padding: .3rem 0; text-align: left; color: var(--soft); }
+.recipe button:hover, .recipe button[aria-current] { color: var(--ink); } .recipe button[aria-current] { font-weight: 600; font-size: 1.1rem; }
+.recipe i { font-style: normal; font-size: .9rem; font-weight: 600; flex: none; width: 1.7rem; height: 1.7rem; border-radius: 50%; border: 1.5px solid var(--edge); display: grid; place-items: center; }
+.recipe :is(.done i, [aria-current] i) { background: var(--lagoon-fill); border-color: var(--lagoon-fill); color: #fff; }
+.recipe p { margin: 0 0 .5rem 2.45rem; }
+
 /* drawing and measuring */
 .handle { fill: var(--sheet); stroke: var(--ink); stroke-width: 2; cursor: move; }
 .handle.mid { fill: var(--ink); fill-opacity: .4; stroke: none; }
@@ -398,6 +426,7 @@ pre { background: var(--wash); padding: .6rem; overflow: auto; white-space: pre-
   .scene .bar { flex-wrap: wrap; } .story { flex-basis: 100%; } .story button span { display: none; } .story li button { min-height: 32px; } .says b { display: block; }
   p.says { min-height: 8rem; font-size: 1.05rem; padding: .7rem .8rem; }
   .todo li { grid-template-columns: 1.9rem 1fr; } .todo a { grid-column: 2; }
+  .handson { display: block; padding: 1rem .8rem; } .pair { justify-content: center; gap: .75rem; margin-bottom: 1.25rem; } .phone { width: 13.5rem; height: 23rem; } .anchor { width: auto; flex: 0 1 7rem; min-width: 0; } .recipe button { min-height: 40px; }
   .tabs { flex-wrap: nowrap; overflow: auto hidden; scrollbar-width: none; gap: 0 1rem; }
   .tabs a { white-space: nowrap; margin-bottom: 0; font-size: .95rem; }
 }

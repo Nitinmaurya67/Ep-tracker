@@ -1,8 +1,10 @@
 """Turns gateway messages into (badge, rssi, battery_mV), and the messages of badges that listen into what they heard.
 
-MOKO's public MKGW1 document says scans are uploaded as JSON over MQTT or HTTP but does not list
-the field names, so this accepts the common spellings anywhere in the message instead of
-assuming one layout. Messages it cannot read are shown on the Devices page.
+MOKO's public MKGW1 document says scans are uploaded as JSON over MQTT or HTTP but does not list the field names. Two open
+projects that read real MOKO gateways show them: GatewayMAC, BLEMAC, RSSI, RawData and BattVoltage from the MKGW1-BW Pro
+(github.com/tanishkaa001/galore-live-beacons), and msg_id, device_info, data, mac, rssi and adv_data from other models
+(github.com/reelyactive/barnowl-mokosmart). This accepts the common spellings anywhere in the message instead of assuming
+one layout. Messages it cannot read are shown on the Devices page.
 """
 import base64
 import binascii
@@ -13,8 +15,8 @@ from collections import namedtuple
 MAC_KEYS = {"mac", "blemac", "blemacaddr", "bleaddr", "macaddress", "macaddr", "devicemac", "advmac",
             "addr", "address", "beaconmac", "tagmac"}
 RSSI_KEYS = {"rssi", "blerssi"}
-BATT_KEYS = {"battery", "batt", "battvoltage", "batteryvoltage", "batteryvol", "vbatt", "batterymv"}
-RAW_KEYS = {"rawdata", "raw", "advdata", "advraw", "data", "srcdata"}
+BATT_KEYS = {"battery", "batt", "battvoltage", "batteryvoltage", "batteryvol", "vbatt", "batterymv", "batterylevel", "battlevel", "batteryvalue"}
+RAW_KEYS = {"rawdata", "raw", "advdata", "rspdata", "advraw", "data", "srcdata"}
 
 
 def norm_mac(v):
@@ -50,11 +52,12 @@ def _key(k):
     return re.sub(r"[^a-z]", "", str(k).lower())
 
 
-def _tlm_battery(raw):
-    """Battery millivolts from an unencrypted Eddystone-TLM frame inside raw advertising hex."""
+# A battery level is millivolts, or a percentage if it is 100 or less. 1 also stands for "the badge says that it is low".
+def _raw_battery(raw):
+    """Battery level from raw advertising hex: an unencrypted Eddystone-TLM frame, or MOKO's own "Sensor info" frame."""
     s = re.sub(r"[^0-9a-f]", "", raw.lower())
-    m = re.search(r"16aafe2000([0-9a-f]{4})", s)
-    return int(m.group(1), 16) or None if m else None
+    m = re.search(r"16aafe2000([0-9a-f]{4})|1601ea80[0-9a-f]{30}([0-9a-f]{4})", s)
+    return int(m[1] or m[2], 16) or None if m else None
 
 
 def _dbm(v):
@@ -63,18 +66,21 @@ def _dbm(v):
     return float(m[1]) if m else None
 
 
-def _millivolts(v):
-    try:
-        v = float(v)
-    except (TypeError, ValueError):
-        return None
-    if 1.5 <= v <= 4.5:
-        return int(v * 1000)
-    return int(v) if 1500 <= v <= 4500 else None   # percentages are ambiguous, so ignored
+def _battery(v):
+    s = str(v).strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(%|m?v)?", s)
+    if not m:
+        return 1 if s.startswith("low") else None
+    n = float(m[1])
+    if m[2] == "%":
+        return max(1, round(n)) if n <= 100 else None
+    if 1.5 <= n <= 4.5:
+        return round(n * 1000)
+    return int(n) if 1500 <= n <= 4500 else None    # 85 without a unit could be anything, so it is ignored
 
 
 def parse(message):
-    """Return a list of (mac, rssi, battery_mV or None)."""
+    """Return a list of (mac, rssi, battery level or None)."""
     out, stack = [], [message]
     while stack:
         node = stack.pop()
@@ -93,9 +99,9 @@ def parse(message):
             elif kk in RSSI_KEYS:
                 rssi = _dbm(v)
             elif kk in BATT_KEYS:
-                batt = batt or _millivolts(v)
+                batt = batt or _battery(v)
             elif kk in RAW_KEYS and isinstance(v, str):
-                batt = batt or _tlm_battery(v)
+                batt = batt or _raw_battery(v)
         if mac and rssi is not None and -127 <= rssi < 0:
             out.append((mac, rssi, batt))
     return out
@@ -136,6 +142,7 @@ def sender(message):
 # ---------- badges that listen (the lab, see anchors.py) ----------
 Report = namedtuple("Report", "badge heard battery")        # heard: [((address of an anchor, another name of it...), rssi)]
 BADGE_KEYS = ("deveui", "badge", "badgeid", "tagid", "trackerid", "deviceid", "device")     # the first one found counts
+OLD_S = 120
 RADIO = {"rxinfo", "rxmetadata", "txinfo", "gatewayids", "correlationids", "networkids", "versionids"}     # about the LoRaWAN radio, not about anchors
 
 
@@ -157,12 +164,13 @@ def anchor_id(v):
 def reports(message, sender=""):
     """[Report] from the message of a network server (ChirpStack, The Things Stack), or of an app that posts plain JSON:
     {"badge": "phone-1", "anchors": [{"major": 1, "minor": 5, "rssi": -70}, {"mac": "...", "rssi": -81}]}.
-    `sender`: whose message it is if it does not say so itself. A report can be empty: the badge works, but heard no anchor."""
+    `sender`: whose message it is if it does not say so itself. A report can be empty: the badge works, but heard no anchor,
+    or it heard them too long ago to say anything about now."""
     out = []
     for m in message if isinstance(message, list) else [message]:
         if not isinstance(m, dict):
             continue
-        heard, names, battery, stack = [], {}, None, [m]
+        heard, names, battery, old, stack = [], {}, None, False, [m]
         while stack:
             node = stack.pop()
             if isinstance(node, list):
@@ -173,7 +181,9 @@ def reports(message, sender=""):
             mac = rssi = major = minor = None
             for k, v in node.items():
                 kk = _key(k)
-                if isinstance(v, (dict, list)):
+                if kk == "age":
+                    old = old or bool(m_ := re.fullmatch(r"(\d+)\s*s?", str(v))) and int(m_[1]) > OLD_S
+                elif isinstance(v, (dict, list)):
                     if kk not in RADIO:
                         stack.append(v)
                 elif kk in BADGE_KEYS:
@@ -183,7 +193,8 @@ def reports(message, sender=""):
                 elif kk in MAC_KEYS:
                     mac = mac or norm_mac(v)
                 elif kk in BATT_KEYS:
-                    battery = battery or _millivolts(v)
+                    b = _battery(v)
+                    battery = b if b == 1 else battery or b
                 elif kk.endswith("major"):
                     major = v
                 elif kk.endswith("minor"):
@@ -193,7 +204,8 @@ def reports(message, sender=""):
                 heard.append((tuple(a for a in (both, mac) if a), rssi))
         badge = next((names[k] for k in BADGE_KEYS if names.get(k)), None) or device_id(sender)
         if badge:
-            out.append(Report(badge, heard or _undecoded(m), battery))
+            raw, level = _undecoded(m)
+            out.append(Report(badge, [] if old else heard or raw, battery or level))
     return out
 
 
@@ -215,15 +227,45 @@ def radio(message):
 
 
 def _undecoded(m):
-    """The anchors in the undecoded message of a MOKO LW008 tracker, so that it also works without a decoder in the network
-    server. Its specification calls this "Bluetooth Location Fixed Data": 3 bytes header, 2 bytes age in seconds, 02 for
-    Bluetooth, the length, and then 6 bytes address and 1 byte signal for every anchor."""
-    up = m.get("uplink_message")
-    raw = m.get("data") or isinstance(up, dict) and up.get("frm_payload")
+    """(the anchors, the battery level) in the undecoded message of a MOKO badge, so that it also works without a decoder in the
+    network server. After the decoders that MOKO's customers use: github.com/LoRaWAN-Product-Decoder/MOKOSMART-LoRaWAN-Product-Decoder"""
+    up = m.get("uplink_message") if isinstance(m.get("uplink_message"), dict) else {}
+    raw = m.get("data") or up.get("frm_payload")
     try:
         b = base64.b64decode(raw, validate=True) if isinstance(raw, str) else b""
     except (ValueError, binascii.Error):
-        return []
-    if len(b) < 14 or b[5] != 2 or b[6] != len(b) - 7 or b[6] % 7 or b[3] * 256 + b[4] > 120:
-        return []
-    return [((b[i:i + 6].hex(), b[i:i + 6][::-1].hex()), b[i + 6] - 256.0) for i in range(7, len(b), 7) if b[i + 6] > 128]
+        b = b""
+    found = _layout(m.get("fPort") or up.get("f_port"), b)
+    if not found:
+        return [], None
+    start, size, address, age, battery = found
+    if (len(b) - start) % size or age > OLD_S:
+        return [], battery
+    heard = []
+    for i in range(start, len(b), size):
+        mac, rssi = b[i + address:i + address + 6], b[i if address else i + 6]
+        if rssi > 128:
+            heard.append(((mac.hex(), mac[::-1].hex()), rssi - 256.0))      # some write the address the other way round
+    return heard, battery
+
+
+def _layout(port, b):
+    """(where the anchors begin, bytes for each, where in them the address is, age in seconds, battery level), or None if this
+    does not look like a list of anchors. A list also comes when the badge heard fewer than it was told to wait for."""
+    n = len(b)
+    if n < 10:
+        return None
+    share, bluetooth_failed = max(1, b[0] & 127) if b[0] & 127 <= 100 else None, (3, 4, 5)
+    volts = 1 if b[0] & 4 else 2200 + 100 * (b[2] >> 4)
+    if port in (None, 2) and b[5] == 2 and b[6] == n - 7:           # LW008-MT
+        return 7, 7, 0, b[3] * 256 + b[4], volts
+    if port == 4 and b[3] in bluetooth_failed and b[4] == n - 5:
+        return 5, 7, 0, 0, volts
+    if port in (8, 9) and b[5] == n - 6:                            # LW006: newer ones add the voltage of every anchor
+        bluetooth = b[3] & 15 == 1 if port == 8 else b[4] & 15 in bluetooth_failed
+        return (6, 7 if (n - 6) % 9 else 9, 1, b[1] * 256 + b[2] if port == 8 else 0, share) if bluetooth else None
+    if port in (8, 12) and share:                                   # LW004-PB, from version 3
+        return 4, 7, 0, b[2] * 256 + b[3], share
+    if port in (9, 13) and share:
+        return 3, 7, 0, 0, share
+    return None

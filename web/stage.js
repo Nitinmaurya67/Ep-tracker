@@ -8,7 +8,7 @@ const U = 100, BADGE = 1.2, AT_1M = -59, LOSS = 25, UNSURE = 5.5;      // units 
 
 export const STEPS = [
   { title: "Anchors call", time: 3600, text: () => "Each anchor on the walls calls out its own number, again and again. That is all it does. It hears nothing, and it needs no cable and no network." },
-  { title: "The badge listens", time: 4200, text: v => `Every ${v.every} seconds the badge listens for a moment. It notes which anchors it hears and how strong each one is. Strong means near.` },
+  { title: "The badge listens", time: 4200, text: v => `While somebody moves, their badge listens every ${v.every} seconds for a moment. It notes the five anchors it hears best and how strong each one is. Strong means near.` },
   { title: "One message", time: 3000, text: () => "The badge sends this list to the gateway in one short radio message. One gateway is enough for the whole lab: it only passes the message on." },
   { title: "The PC works it out", time: 5200, text: () => "For every square metre the program asks: would a badge right here hear this? After one anchor many places still fit. With each further anchor fewer are left." },
   { title: "You see it", time: 3800, text: (v, o) => `The dashboard shows the spot, the area and a circle for how far off it may be. Here it is ${far(o.off)} off. If that role may not be there, the manager gets a quiet alert.` },
@@ -82,7 +82,7 @@ export class Stage {
   }
   loud(x, y, u, v) { return AT_1M - 3.5 - LOSS * Math.log10(Math.max(.5, Math.hypot(x - u, y - v, this.height - BADGE))); }
   think() {             // for every square: how well does it fit, after one anchor, after two, ...
-    const heard = this.heard = this.hear().slice(0, 6), sum = this.cells.map(() => 0);
+    const heard = this.heard = this.hear().slice(0, 5), sum = this.cells.map(() => 0);
     this.fits = heard.map(a => {
       this.cells.forEach(([x, y], c) => { sum[c] -= Math.min(9, ((a.rssi - this.loud(a.x, a.y, x, y)) / UNSURE) ** 2 / 2); });
       const best = Math.max(...sum); return sum.map(v => Math.exp(v - best));

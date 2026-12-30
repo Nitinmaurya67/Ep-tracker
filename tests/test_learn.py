@@ -107,6 +107,16 @@ class Learning(Base):
         self.assertIsNone(self.eng.trainer.round(1, self.t))
         self.assertEqual(self.db.all("SELECT * FROM learned"), [])
 
+    def test_a_badge_that_lies_still_goes_on_where_it_was(self):
+        rows = lambda: len(self.eng.trainer.rows[1][1])
+        self.work(5)
+        self.t += 60                                        # still, so only one report a minute
+        self.work(5)
+        self.assertEqual(rows(), 1)
+        self.t += 200                                       # lost
+        self.work(5)
+        self.assertEqual(rows(), 2)
+
     def test_only_people_on_duty_outside_private_areas(self):
         self.db.run("UPDATE zones SET private=1")
         self.db.run("INSERT INTO staff(name,role_id,badge,shift_start,shift_end,kind) VALUES('Trolley',1,'b2x','00:00','23:59','item')")

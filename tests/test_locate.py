@@ -3,7 +3,7 @@ import random
 import time
 import unittest
 
-from tracker.locate import (AT_1M, BADGE_DB, CELL_M, LOSS, MOST_CELLS, MOST_NEAR, SILENT, STRENGTHS, SignalMap, area, expected, fit, inside,
+from tracker.locate import (AT_1M, BADGE_DB, CELL_M, CUT_DB, LOSS, MOST_CELLS, MOST_NEAR, SILENT, STRENGTHS, SignalMap, area, below, expected, fit, inside, limit,
                             metres, zone_at)
 
 
@@ -95,6 +95,13 @@ class Map(unittest.TestCase):
         alone = m.places(self.follow(m, {"left": -90}, 5))
         silent = m.places(self.follow(m, {"left": -90, "right": SILENT}, 5))
         self.assertGreater(silent[1], alone[1] + .05)                             # the right one hears nothing: so she is left
+
+    def test_weaker_than_the_ones_that_were_named(self):
+        m = self.make()
+        where = lambda right: m.places(self.follow(m, {"left": -80, "right": right}, 5))[1]
+        self.assertLess(where(below(-60)), where(below(-85)))                     # the lower the limit, the further from the right one
+        self.assertEqual(where(-103.4), where(SILENT))                            # a signal hardly received at all is no limit
+        self.assertEqual([limit(v) for v in (below(-70), SILENT, -103.4)], [-70, CUT_DB, CUT_DB])
 
     def test_a_loud_badge_is_recognised_as_loud(self):
         m = self.make()

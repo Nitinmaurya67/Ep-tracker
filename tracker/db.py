@@ -100,7 +100,8 @@ DEFAULTS = {
     "badge_missing_s": 300,
     "badge_height": 1.2,
     "learn": True,              # get better by itself, see learn.py
-    "report_every_s": 10,       # the lab: seconds between two reports of a badge
+    "report_every_s": 10,       # the lab: seconds between two reports of a badge that moves
+    "report_still_s": 60,       # the lab: the same for a badge that lies still
     "anchor_power": 0,          # the lab: how strong the anchors send, in dBm
     "phone_alert_url": "",
     "phone_alert_names": False,

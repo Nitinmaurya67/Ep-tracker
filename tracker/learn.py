@@ -19,11 +19,10 @@ import time
 from collections import defaultdict
 from operator import add, mul
 
-from .locate import CUT_DB, SILENT, STRENGTHS
+from .locate import CUT_DB, SILENT, STRENGTHS, limit
 
 FADE = 0.8              # how much of what was learned before still counts after a round
 SHORTEST = 24           # signals in a row from one badge that are worth learning from
-GAP_S = 20              # a longer silence ends the row
 FIRST = 6               # the first ones of a row only show where the badge is; they are no test
 CHUNK = 15              # so many in a row count as one independent test
 CLEARLY = 2.0           # standard errors by which a new map has to be better
@@ -35,12 +34,13 @@ class Trainer:
 
     # ---------- 1. collect ----------
     def note(self, sid, pid, weight, vec, count, walked, now):
-        """One more look at a badge. Called by the engine, which holds its lock."""
+        """One more look at a badge. Called by the engine, which holds its lock. A silence ends the row if the badge counts as lost
+        after it. A shorter one does not: in the lab a badge that lies still reports only once a minute."""
         rows = self.rows.setdefault(pid, {})
         if self.have(pid) >= self.e.round_size:
             return
         mine = rows.setdefault(sid, [])
-        if not mine or now - mine[-1]["last"] > GAP_S + walked:
+        if not mine or now - mine[-1]["last"] > self.e.lost_s + walked:
             mine.append({"weight": weight, "strength": self.e.strength.get(self.e.staff[sid]["badge"]), "looks": []})
         mine[-1]["looks"].append((vec, count, walked))
         mine[-1]["last"] = now
@@ -156,8 +156,9 @@ class Seen:
                 self.total[g] = [t + v * w - b for t, w, b in zip(self.total[g], where, by_badge)]
             else:                                                                   # not heard: weaker than can be heard, nobody knows how much
                 half = [w / 2 for w in where]
+                faint = self.faint[g] if limit(v) == CUT_DB else [min(-e, limit(v)) for e in self.plan.expect[g]]      # or weaker than those that were named
                 self.weight[g] = list(map(add, self.weight[g], half))
-                self.total[g] = list(map(add, self.total[g], map(mul, half, self.faint[g])))
+                self.total[g] = list(map(add, self.total[g], map(mul, half, faint)))
 
     def merged(self, before):
         """{gateway id: [[x, y (fractions of the plan), area id, looks, average signal]]}, one for every block of 2 x 2 squares."""

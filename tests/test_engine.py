@@ -690,10 +690,36 @@ class Parser(unittest.TestCase):
                   {"beacons": [{"ble_mac": "c4-9a-01-22-3b-4f", "ble_rssi": -61, "x": None}]}):
             self.assertEqual(parser.parse(m), want)
 
+    def test_what_real_moko_gateways_send(self):
+        """The field names seen by two open projects that read real MOKO gateways, see parser.py. Addresses are invented."""
+        raw = "020106181601EA803C0000022CFFECFFF4041800DE015B0C100000010A094D4B2053656E736F72"
+        pro = [{"Format": "Gateway", "GatewayMAC": "AABBCCDDEE01"},
+               {"Format": "RawData", "BLEMAC": "C49A01223B4F", "BLEName": "MK Sensor", "RSSI": -61, "RawData": raw},
+               {"Format": "MK Tag-Tag info", "BLEMAC": "C49A01223B50", "RSSI": -70, "BattVoltage": 3004}]
+        self.assertEqual(sorted(parser.parse(pro)), [("c49a01223b4f", -61.0, 0x0C10), ("c49a01223b50", -70.0, 3004)])
+        self.assertEqual(parser.sender(pro), "aabbccddee01")
+        others = {"msg_id": 3070, "device_info": {"mac": "aabbccddee01"}, "data": [{"mac": "c49a01223b4f", "timestamp": 1767585600000, "rssi": -61, "adv_data": "020106", "rsp_data": raw}]}
+        older = {"msg_id": 3004, "device_info": {"mac": "aabbccddee01"}, "data": [{"type": 0, "value": {"mac": "C49A01223B4F", "timestamp": "2026-01-05T10:00:00", "rssi": -61, "raw data": raw}}]}
+        for m in (others, older):
+            self.assertEqual((parser.parse(m), parser.sender(m)), ([("c49a01223b4f", -61.0, 0x0C10)], "aabbccddee01"))
+
+    def test_battery_in_other_words(self):
+        read = lambda v: parser.parse({"mac": "c49a01223b4f", "rssi": -60, "battery": v})[0][2]
+        self.assertEqual([read(v) for v in ("3.6", "3004 mV", "2.9V", "85%", "Low battery", "Normal", 85, "", None)], [3600, 3004, 2900, 85, 1, None, None, None, None])
+
     def test_battery(self):
         raw = "0201060303AAFE1116AAFE20000B5419800000012C00000E10"
         self.assertEqual(parser.parse({"mac": "c49a01223b4f", "rssi": -60, "rawData": raw})[0][2], 0x0B54)
         self.assertEqual(parser.parse({"mac": "c49a01223b4f", "rssi": -60, "battVoltage": 2950})[0][2], 2950)
+
+    def test_battery_in_mokos_own_message(self):
+        raw = "020106181601EA803C0000022CFFECFFF4041800DE015B0C100000010A094D4B2053656E736F72"        # the example in MOKO's app manual
+        read = lambda v: parser.parse({"mac": "c49a01223b4f", "rssi": -60, "rawData": v})[0][2]
+        self.assertEqual(read(raw), 0x0C10)
+        self.assertEqual(read("0201060303AAFE1116AAFE20000C870D800000065900003F6F"), 0x0C87)          # the same manual, TLM
+        self.assertEqual(read(raw.replace("0C10", "0064")), 100)                                       # set to percent
+        self.assertIsNone(read(raw.replace("0C10", "0000")))
+        self.assertIsNone(read(raw[:44]))                                                              # cut off before the battery
 
     def test_what_a_technician_may_read(self):
         ours, guest = "c4:9a:01:22:3b:4f", "aa:bb:cc:dd:ee:ff"

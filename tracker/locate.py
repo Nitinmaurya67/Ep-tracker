@@ -20,7 +20,8 @@ AT_1M, LOSS = -59.0, 2.5            # used until a gateway is measured: signal a
 LOSS_RANGE = 1.0, 6.0               # anything outside is a mistake in the measurement
 WALL_DB = 5.0                       # lost on the way into or out of an area with walls, until spots tell more
 GATEWAY_M, BADGE_M = 2.8, 1.2       # usual heights above the floor
-SILENT = -100.0                     # stands for "this gateway does not hear the badge"
+SILENT = -100.0                     # this or less stands for "this gateway does not hear the badge"
+WEAKER = -1000.0                    # WEAKER + v stands for "weaker than v": see below()
 CUT_DB = -95.0                      # weaker signals are not received
 CELL_M, MOST_CELLS = 1.0, 400       # size of a square; bigger squares on big plans, to keep up with many people
 MOST_NEAR = 4 * MOST_CELLS          # squares to look at while making the map, whatever the shape of the areas
@@ -42,6 +43,16 @@ BORDER_M = 3.0                      # a spot across an area border tells as litt
 STAND_M, ELSEWHERE = 1.2, 0.1       # people stand within about this far of a taught spot; how usual the rest of the area is
 STANDING_DB = 4.0                   # for the forecast: what stays wrong while somebody stands in one place
 SIZE_COUNTS = 0.5                   # is somebody more likely in a big area? 0: every area alike, 1: by its size
+
+
+def below(v):
+    """Stands for "weaker than v" in the signals of one moment: a badge that names only its strongest anchors left this one out."""
+    return WEAKER + v
+
+
+def limit(v):
+    """For a signal that was not heard: it was weaker than this."""
+    return v - WEAKER if v < WEAKER / 2 else CUT_DB
 
 
 def metres(rssi, at_1m=AT_1M, loss=LOSS):
@@ -102,7 +113,7 @@ def _tables(missed):
         var = ECHO_DB ** 2 / readings + ERROR_DB ** 2
         return [table(lambda b: min((a - b) ** 2, CLIP_DB ** 2) / (2 * var)) for a in range(128)]
     return [match(n) for n in (1, 2, 3)], \
-        {s: table(lambda b: -math.log(max(missed, 0.5 * math.erfc((s - b - CUT_DB) / 5.5 / math.sqrt(2))))) for s in STRENGTHS}
+        {s: table(lambda b: -math.log(max(missed, 0.5 * math.erfc((s - b - CUT_DB) / 5.5 / math.sqrt(2))))) for s in range(-128, 5)}
 
 
 CHANCE = [math.exp(-FINE * i) for i in range(1 << 16)]
@@ -262,7 +273,7 @@ class SignalMap:
                     return expected(self.distance(g, x, y), a, n) - self.walls(g, zone)
                 plain[g["id"]] = [usual(x, y, z) for x, y, z in zip(self.x, self.y, self.zone)]
                 there = [(s["vec"][g["id"]], usual(s["x"], s["y"], s["zone"])) for s in spots]
-                rest.append([min(0.0, CUT_DB - 3 - u) if v <= SILENT else v - u for v, u in there])
+                rest.append([min(0.0, limit(v) - 3 - u) if v <= SILENT else v - u for v, u in there])
             if not spots:
                 rows |= plain
                 continue
@@ -329,7 +340,7 @@ class SignalMap:
 
     def follow(self, belief, steps, vec, count, seconds=1, body=None):
         """So many seconds later. belief: [per strength: [chance per square]]; vec: {gateway id: signal, SILENT, or missing if
-        nothing is known}; count: {gateway id: number of signals behind it}; body: 0 for a badge that nobody wears.
+        nothing is known, or below(another signal)}; count: {gateway id: number of signals behind it}; body: 0 for a badge that nobody wears.
         Returns the new belief, or None without evidence."""
         return self.weigh(belief, steps, vec, count, seconds, body)[0]
 
@@ -343,8 +354,8 @@ class SignalMap:
             belief = self._walk(belief, steps)
         out, headings, lanes = [], range(HEADINGS if body else 1), struct.Struct(f"<{self.n}H").unpack
         for strength, moved in zip(STRENGTHS, belief):
-            heard = [(rows, self.match[min(c, 3) - 1][min(127, max(0, round(strength - v)))] if v > SILENT else self.unheard[strength])
-                     for rows, v, c in known]
+            heard = [(rows, self.match[min(c, 3) - 1][min(127, max(0, round(strength - v)))] if v > SILENT else
+                      self.unheard[max(-128, min(4, round(strength + CUT_DB - limit(v))))]) for rows, v, c in known]
             # All squares at once: a square is two bytes of one very long number, so adding the numbers adds up every square.
             bad = [sum(int.from_bytes(rows[h].translate(table), "little") for rows, table in heard) for h in headings]
             chances = [map(CHANCE.__getitem__, lanes(b.to_bytes(2 * self.n, "little"))) for b in bad]

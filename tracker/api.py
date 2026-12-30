@@ -258,7 +258,7 @@ def gateway_fields(app, d, gid=None):
         if app.engine.anchors:
             mac = parser.anchor_id(d["mac"])
             if not mac:
-                raise Problem("Enter the anchor's major and minor number, like 1-5, or the 12 letters and digits of its address.")
+                raise Problem("Enter the 12 letters and digits of the anchor's address, or its major and minor number, like 1-5.")
         else:
             mac = parser.norm_mac(d["mac"]) or str(d["mac"]).strip().lower()
             if not re.fullmatch(r"[a-z0-9_-]{1,32}", mac):
@@ -837,7 +837,7 @@ def settings(app, user, q, d):
            "gateway_offline_s": number(d, "gateway_offline_s", 15, 3600), "badge_missing_s": number(d, "badge_missing_s", 60, 7200),
            "badge_height": number(d, "badge_height", 0.2, 2.5)}
     if app.engine.anchors:
-        new |= {"report_every_s": number(d, "report_every_s", 1, 600), "anchor_power": number(d, "anchor_power", -40, 10)}
+        new |= {"report_every_s": number(d, "report_every_s", 1, 600), "report_still_s": number(d, "report_still_s", 1, 3600), "anchor_power": number(d, "anchor_power", -40, 10)}
     for k, v in new.items():
         app.db.put(k, v)
     return changed(app, user, "Changed settings")

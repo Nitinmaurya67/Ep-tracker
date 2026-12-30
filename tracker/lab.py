@@ -3,6 +3,7 @@
 seed() is the starting setup of the real lab. The rest is its demo: invented people whose badges listen to pretend anchors and
 report through the same intake as real ones. The radio is the same *model* as in simulator.py, not a measurement.
 """
+import base64
 import json
 import math
 import random
@@ -59,7 +60,8 @@ PEOPLE = [  # name, role, where they tend to go
     ("Visitor 1", "Visitor", {"Entrance": 5, "Workbenches": 3, "Test area": 1}),
 ]
 TROLLEY = ("Instrument trolley", {"Workbenches": 3, "Test area": 3})
-MOST_NAMED = 8                  # anchors a badge names in one report
+MOST_NAMED = 5                  # anchors a badge names in one report: the most that MOKO's LW006 and LW008 can be set to
+STILL_S = 30                    # so long without a movement, and a badge counts as lying still: the least that can be set
 MISSED = 0.03                   # share of anchors a badge misses while it listens
 
 
@@ -72,8 +74,20 @@ class Listener(simulator.Walker):
     def _way(self, area, spot):
         return [spot]
 
-    def listen(self, world, anchors, t, body=True):
-        """One report: [(anchor id, rssi)], the strongest first."""
+    quiet = 0                   # seconds since the badge last moved
+
+    def step(self, dt):
+        super().step(dt)
+        self.quiet = 0 if self.moving else self.quiet + dt
+
+    def next(self, t, due, every, still):
+        """When the next report is due, if one was due at `due`. A badge that lies still reports less often, and soon after it moves."""
+        if t >= due:
+            return t + (still if self.quiet > STILL_S else every)
+        return min(due, t + every) if self.quiet == 0 else due
+
+    def listen(self, world, anchors, t, body=True, first=False):
+        """One report: [(anchor id, rssi)], the strongest first. `first`: those it happened to hear first instead of the strongest."""
         out = []
         for g, (ax, ay) in anchors.items():
             dx, dy = ax * PX_PER_M - self.x, ay * PX_PER_M - self.y
@@ -82,6 +96,8 @@ class Listener(simulator.Walker):
             rssi = simulator.TX + self.differs - loss + self._echo(g, t) + self.rng.gauss(0, 1.2)
             if self.rng.random() > MISSED and rssi > -96:
                 out.append((g, round(rssi)))
+        if first:
+            out = self.rng.sample(out, min(len(out), MOST_NAMED))
         return sorted(out, key=lambda x: -x[1])[:MOST_NAMED]
 
 
@@ -119,7 +135,7 @@ def teach(db, world, rng, start=0, apart=2.4):
 def prepare(db):
     """Fill an empty database for the demo. Returns the room, so that the badges later are in the one that was taught."""
     seed(db)
-    db.run("UPDATE gateways SET mac='1-'||substr(id,7)")
+    db.run("UPDATE gateways SET mac='02000000000'||substr(id,7)")        # invented addresses
     rng = random.Random(7)
     world = simulator.World(rng, anchors_of(db))
     teach(db, world, rng, time.time() - 3600, apart=2.2)        # close enough that every area counts as fully taught
@@ -145,10 +161,11 @@ SPARE_HUB, SPARE_BADGE = "a840410000000001", "fe000000000000ff"        # the gat
 
 
 def message(name, badge, heard, addresses, n):
-    """Like a network server (ChirpStack) sends it."""
-    beacons = [dict(zip(("major", "minor"), map(int, addresses[g].split("-")))) | {"rssi": r} for g, r in heard]
-    return {"deviceInfo": {"applicationName": "Lab demo", "deviceName": name, "devEui": badge}, "fCnt": n, "fPort": 2,
-            "object": {"beacons": beacons}, "rxInfo": [{"gatewayId": SPARE_HUB, "rssi": -52}]}
+    """The message of a MOKO LW006, as a network server (ChirpStack) without a decoder passes it on: see parser._layout."""
+    near = b"".join(bytes([256 + rssi]) + bytes.fromhex(addresses[g]) + bytes(2) for g, rssi in heard)
+    data = bytes([95 - int(badge[-2:], 16) % 40, 0, 2, 1, 0, len(near)]) + near         # begins with the battery level
+    return {"deviceInfo": {"applicationName": "Lab demo", "deviceName": name, "devEui": badge}, "fCnt": n, "fPort": 8,
+            "data": base64.b64encode(data).decode(), "rxInfo": [{"gatewayId": SPARE_HUB, "rssi": -52}]}
 
 
 def run(app, port, world):
@@ -158,19 +175,19 @@ def run(app, port, world):
     walkers = [Listener(f"fe{i:014x}", dict(where), rng, stay=(35, 120) if role else (120, 500), speed=1.0) for i, (_, role, where) in enumerate(crowd, 1)]
     crowd.append(("Badge on the table", None, {}))
     walkers.append(Listener(SPARE_BADGE, {"Entrance": 1}, rng, stay=(1e9, 1e9)))
-    every = app.engine.every
 
     def loop():
         t = time.time()
-        due = [t + every * i / len(walkers) for i in range(len(walkers))]
+        due = [t + app.engine.every * i / len(walkers) for i in range(len(walkers))]
         count = 0
         while app.running:
             t = max(t + 1, time.time() - 5)             # after the PC slept, carry on from now
             for i, w in enumerate(walkers):
                 w.step(1)
-                if t < due[i]:
+                now, due[i] = t >= due[i], w.next(t, due[i], app.engine.every, app.engine.still)
+                if not now:
                     continue
-                due[i] = t + every + rng.uniform(-.4, .4)
+                due[i] += rng.uniform(-.4, .4)
                 count += 1
                 body = message(crowd[i][0], w.mac, w.listen(world, anchors, t, body=crowd[i][1] is not None), addresses, count)
                 try:
