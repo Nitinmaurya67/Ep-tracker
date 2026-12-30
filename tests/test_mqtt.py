@@ -105,6 +105,22 @@ class Gateways(Base):
         with self.assertRaises(Problem):
             self.ask(app, "POST", "/api/available", {"who": "0" * 64})
 
+    def test_a_name_that_anybody_can_read_is_no_secret(self):
+        app = self.app()
+        port = self.receive(app)
+        for n, user in enumerate((KITCHEN, "70b3d57ed0001234", "kitchen-gateway-number-1")):      # no password
+            Client(port, f"MK-{n}", user).ping()
+        self.assertEqual([w["safe"] for w in self.ask(app, "GET", "/api/available")["waiting"]], [False] * 3)
+
+    def test_too_much_from_somebody_unknown(self):
+        port = self.receive(self.app())
+        a = Client(port, "MK-1")
+        a.wire.send(mqtt.pack(0x82, b"\0\1" + b"\0\0\0" * 5000))
+        self.assertEqual(a.wire.read(5), (0x90, b"\0\1" + bytes(5000)))              # one answer for each topic
+        a.wire.send(mqtt.pack(0x82, b"\0\1" + b"\0\0\0" * 6000))
+        with self.assertRaises((ConnectionError, mqtt.Broken)):
+            a.wire.read(5)
+
     def test_same_name_with_another_password_is_somebody_else(self):
         app = self.app()
         port = self.receive(app)

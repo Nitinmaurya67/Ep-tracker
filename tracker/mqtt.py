@@ -19,6 +19,7 @@ import time
 PORT, TOPIC = 1884, "/v1/devices/me/telemetry"
 USUAL = {"mode": "off", "host": "", "port": PORT, "topic": TOPIC, "user": "", "password": "", "tls": False}
 MOST_BYTES, MOST_OPEN, MOST_WAITING = 512_000, 60, 30
+MOST_OTHER = 16_000             # bytes in anything but a message: signing in, asking for topics
 KEEP_S = 30                     # the reader says that it is still there this often
 REFUSED = {1: "it wants another version of MQTT", 2: "it does not like the name of this program", 3: "it is not available",
            4: "wrong user name or password", 5: "this user name may not connect"}
@@ -103,7 +104,7 @@ class Wire:
                     break
                 if at == 4:
                     raise Broken("no length")
-            if size > MOST_BYTES:
+            if size > (MOST_BYTES if self.buffer[0] >> 4 == 3 else MOST_OTHER):
                 raise Broken("too large")
             while len(self.buffer) < at + 1 + size:
                 self._more(20)
@@ -187,7 +188,7 @@ class Receiver:
             password = c.bytes() if flags & 64 else b""
             # Who it is: whoever has this user name and password. Without them only the name is left, which anybody can copy.
             who = hashlib.sha256(b"user\0" + user + b"\0" + password if user else b"name\0" + name.encode()).hexdigest()
-            me = {"who": who, "name": re.sub(r"[^\w.:@/ -]", "", name)[:60] or ip, "ip": ip, "user": user, "safe": bool(user and password) or len(user) >= 12}
+            me = {"who": who, "name": re.sub(r"[^\w.:@/ -]", "", name)[:60] or ip, "ip": ip, "user": user, "safe": bool(user and password)}
             wire.send(pack(0x20, b"\0\0"))
             self._seen(me)
             while self.running:
@@ -201,11 +202,11 @@ class Receiver:
                 elif kind == 6:
                     wire.send(pack(0x70, body[:2]))
                 elif kind == 8:                                 # it may ask for messages, there just never are any
-                    c, number, answer = Cursor(body[2:]), body[:2], b""
-                    while c.rest():
+                    c, topics = Cursor(body[2:]), 0
+                    while c.at < len(c.body):
                         c.bytes(), c.take(1)
-                        answer += b"\0"
-                    wire.send(pack(0x90, number + answer))
+                        topics += 1
+                    wire.send(pack(0x90, body[:2] + bytes(topics)))
                 elif kind == 10:
                     wire.send(pack(0xB0, body[:2]))
                 elif kind == 12:

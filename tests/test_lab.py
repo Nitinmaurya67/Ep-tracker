@@ -63,6 +63,7 @@ class Messages(unittest.TestCase):
         too_few = read(battery_level="Low battery", battery_value="3.1", obj={"reasons_for_positioning_failure_code": 4, "location_failure_data": [{"mac_address": "c49a01223b4f", "rssi": "-71dBm"}]})
         self.assertEqual((too_few.heard, too_few.battery), (two[:1], 1))        # fewer than it should wait for, but still worth something
         self.assertEqual(read(age="600s", mac_data=[{"mac": "c49a01223b4f", "rssi": "-71dBm"}]).heard, [])
+        self.assertEqual(len(read(age="9" * 5000, mac_data=[{"mac": "c49a01223b4f", "rssi": "-71dBm"}]).heard), 1)      # nonsense, but no reason to stop
 
     def test_undecoded_messages_of_other_badges(self):
         a, b = "c49a01223b4f", "c49a01223b50"

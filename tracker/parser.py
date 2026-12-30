@@ -32,20 +32,41 @@ _ADDRESS = re.compile(r"""(?ix) (?P<time> (?<!\d) (?:19|20)\d\d-\d\d-\d\d [T\s] 
     | (?<![0-9a-f]) [0-9a-f] (?: [\s:.\-]* [0-9a-f] ){11,}""")
 
 
+PACKED_KEYS = RAW_KEYS | {"frmpayload", "payload", "payloadraw", "phypayload", "bytes"}
+_PACKED = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
+
+
+def _unpacked(v, key=""):
+    """The message without packed bytes (Base64, or a list of numbers). Addresses in there would not be recognised."""
+    if isinstance(v, dict):
+        return {k: _unpacked(x, _key(k)) for k, x in v.items()}
+    if isinstance(v, list):
+        return f"({len(v)} bytes)" if len(v) > 5 and all(type(x) is int and 0 <= x < 256 for x in v) else [_unpacked(x, key) for x in v]
+    if key in PACKED_KEYS and isinstance(v, str) and _PACKED.fullmatch(v) and not re.fullmatch(r"[0-9a-fA-F]+", v):
+        return f"({len(v.rstrip('=')) * 3 // 4} bytes)"
+    return v
+
+
 def masked(raw, known):
     """The text of a message for the technician, without the addresses of devices that are not ours (guests' phones)."""
     try:                                    # as parse() sees it: no escapes, no unusual encoding
-        text = json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"))
+        text, plain = json.dumps(_unpacked(json.loads(raw)), ensure_ascii=False, separators=(",", ":")), False
     except (ValueError, RecursionError):
-        text = raw.decode("utf-8", "replace").replace("\0", "")
+        text, plain = raw.decode("utf-8", "replace").replace("\0", ""), True
     if len(text) > 4000:
-        text = re.sub(r"[0-9a-fA-F\s:.\-]+$", "", text[:4000])     # half an address at the cut would not be recognised
+        end = 4000                          # half an address at the cut would not be recognised
+        while end and (text[end - 1] in "0123456789abcdefABCDEF:.-" or text[end - 1].isspace()):
+            end -= 1
+        text = text[:end]
 
     def hide(m):
         if m["time"] or norm_mac(m[0]) in known:
             return m[0]
         return "(other device)" if norm_mac(m[0]) else m[0][:4] + "..."     # longer: raw adverts, which can hold addresses
-    return _ADDRESS.sub(hide, text)[:1500]
+    text = _ADDRESS.sub(hide, text)
+    if plain:                               # not JSON, so nothing says what is packed: whatever is long and without a space
+        text = re.sub(r"[A-Za-z0-9+/_-]{16,}={0,2}", lambda m: f"({len(m[0])} characters)", text)
+    return text[:1500]
 
 
 def _key(k):
@@ -182,7 +203,7 @@ def reports(message, sender=""):
             for k, v in node.items():
                 kk = _key(k)
                 if kk == "age":
-                    old = old or bool(m_ := re.fullmatch(r"(\d+)\s*s?", str(v))) and int(m_[1]) > OLD_S
+                    old = old or bool(m_ := re.fullmatch(r"(\d{1,9})\s*s?", str(v))) and int(m_[1]) > OLD_S
                 elif isinstance(v, (dict, list)):
                     if kk not in RADIO:
                         stack.append(v)

@@ -1,3 +1,4 @@
+import base64
 import json
 import math
 import re
@@ -732,6 +733,15 @@ class Parser(unittest.TestCase):
         self.assertIn("2026-01-05 10:00:00", show(json.dumps({"mac": ours, "time": "2026-01-05 10:00:00"})))
         self.assertNotIn("aa:bb:cc", show("x" * 3990 + guest))            # cut off in the middle of an address
         self.assertEqual(show(b"\xff\x00\x01"), "\ufffd\x01")
+        packed = base64.b64encode(bytes.fromhex("5a00030150" + "12" + "b9aabbccddeeff0bb8" * 2)).decode()          # an undecoded badge that heard a phone
+        for m in ({"fPort": 8, "data": packed}, {"uplink_message": {"frm_payload": packed}}, {"decoded_payload": {"bytes": list(base64.b64decode(packed))}}):
+            self.assertIn("(24 bytes)", show(json.dumps(m)))
+            self.assertNotIn(packed[8:16], show(json.dumps(m)))
+        self.assertNotIn(packed[8:16], show("data=" + packed))
+        self.assertIn("KitchenGateway01", show(json.dumps({"name": "KitchenGateway01", "data": [{"mac": ours, "rssi": -60}]})))
+        began = time.perf_counter()
+        show(json.dumps(" " * 3990 + "x" * 200))
+        self.assertLess(time.perf_counter() - began, .05)
 
     def test_rubbish(self):
         for m in (None, 5, "x", {"mac": "zz", "rssi": -5}, {"mac": "c49a01223b4f", "rssi": 5}, {"mac": ["a"], "rssi": {}}):
